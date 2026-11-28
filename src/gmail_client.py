@@ -1,0 +1,246 @@
+"""Gmail IMAP client for fetching KKP Dime! Confirmation Note emails and PDFs."""
+
+from __future__ import annotations
+
+import email
+import hashlib
+import imaplib
+from dataclasses import dataclass
+from datetime import date
+from email.header import decode_header
+from typing import Callable, Iterator
+
+GMAIL_IMAP_HOST = "imap.gmail.com"
+GMAIL_IMAP_PORT = 993
+DIME_SENDER = "no-reply@dime.co.th"
+CONFIRMATION_SUBJECT_KEYWORDS = ("confirmation note", "ใบยืนยันการซื้อขาย")
+
+_IMAP_MONTHS = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+@dataclass(frozen=True)
+class PdfAttachment:
+    """Raw PDF attachment extracted from an email message."""
+
+    filename: str
+    data: bytes
+
+
+@dataclass(frozen=True)
+class ConfirmationEmail:
+    """Decoded Dime! Confirmation Note email with extracted PDF attachments."""
+
+    message_id: str
+    subject: str
+    date: str | None
+    attachments: tuple[PdfAttachment, ...]
+
+
+def format_imap_since(since: str | date) -> str:
+    """Convert an ISO YYYY-MM-DD string or date to IMAP DD-Mon-YYYY format."""
+    parsed = date.fromisoformat(since) if isinstance(since, str) else since
+    return f"{parsed.day:02d}-{_IMAP_MONTHS[parsed.month]}-{parsed.year}"
+
+
+def decode_mime_header(raw_value: str | None) -> str:
+    """Decode RFC 2047 MIME-encoded headers (including UTF-8 Thai subjects)."""
+    if not raw_value:
+        return ""
+
+    parts: list[str] = []
+    for chunk, charset in decode_header(raw_value):
+        if isinstance(chunk, bytes):
+            encoding = charset or "utf-8"
+            try:
+                parts.append(chunk.decode(encoding, errors="replace"))
+            except LookupError:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(chunk)
+    return "".join(parts).strip()
+
+
+def is_confirmation_subject(subject: str) -> bool:
+    """Return True if decoded subject matches Dime! Confirmation Note filters."""
+    lowered = subject.lower()
+    return any(keyword in lowered for keyword in CONFIRMATION_SUBJECT_KEYWORDS)
+
+
+def parse_confirmation_email(raw_bytes: bytes) -> ConfirmationEmail | None:
+    """Parse raw RFC822 email bytes into a ConfirmationEmail if subject matches.
+
+    Returns None when the decoded subject is not a Confirmation Note
+    (for example, Monthly Statements or OTP notifications from Dime!).
+    """
+    msg = email.message_from_bytes(raw_bytes)
+    subject = decode_mime_header(msg.get("Subject"))
+    if not is_confirmation_subject(subject):
+        return None
+
+    raw_message_id = decode_mime_header(msg.get("Message-ID"))
+    if raw_message_id:
+        message_id = raw_message_id
+    else:
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        message_id = f"<sha256:{digest}@dime.local>"
+
+    date_header = decode_mime_header(msg.get("Date")) or None
+
+    attachments: list[PdfAttachment] = []
+    pdf_index = 1
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+
+        raw_filename = part.get_filename()
+        filename = decode_mime_header(raw_filename) if raw_filename else ""
+        content_type = (part.get_content_type() or "").lower()
+
+        is_pdf = filename.lower().endswith(".pdf") or content_type == "application/pdf"
+        if not is_pdf:
+            continue
+
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+
+        attachments.append(
+            PdfAttachment(
+                filename=filename or f"attachment_{pdf_index}.pdf",
+                data=bytes(payload),
+            )
+        )
+        pdf_index += 1
+
+    return ConfirmationEmail(
+        message_id=message_id,
+        subject=subject,
+        date=date_header,
+        attachments=tuple(attachments),
+    )
+
+
+class GmailClient:
+    """Read-only Gmail IMAP client for fetching Dime! Confirmation Note PDFs."""
+
+    def __init__(
+        self,
+        email_address: str,
+        app_password: str,
+        *,
+        host: str = GMAIL_IMAP_HOST,
+        port: int = GMAIL_IMAP_PORT,
+        imap_factory: Callable[..., imaplib.IMAP4_SSL] | None = None,
+    ) -> None:
+        self.email_address = email_address.strip()
+        self.app_password = app_password.strip()
+        self.host = host
+        self.port = port
+        self._imap_factory = imap_factory
+        self._conn: imaplib.IMAP4_SSL | None = None
+
+    def connect(self) -> None:
+        if not self.email_address or not self.app_password:
+            raise ValueError(
+                "Missing Gmail credentials: set GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env."
+            )
+        factory = self._imap_factory or imaplib.IMAP4_SSL
+        conn = factory(self.host, self.port)
+        conn.login(self.email_address, self.app_password)
+        self._conn = conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.logout()
+            finally:
+                self._conn = None
+
+    def __enter__(self) -> GmailClient:
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def iter_confirmation_emails(
+        self,
+        *,
+        since: str | date | None = None,
+        mailbox: str = "INBOX",
+        sender: str = DIME_SENDER,
+    ) -> Iterator[ConfirmationEmail]:
+        """Yield matching Dime! Confirmation Note emails in mailbox order."""
+        if self._conn is None:
+            self.connect()
+        assert self._conn is not None
+
+        status, _ = self._conn.select(mailbox, readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Failed to select IMAP mailbox {mailbox!r}: {status}")
+
+        criteria: list[str] = ["FROM", f'"{sender}"']
+        if since is not None:
+            criteria.extend(["SINCE", format_imap_since(since)])
+
+        status, data = self._conn.search(None, *criteria)
+        if status != "OK":
+            raise RuntimeError(f"IMAP search failed with status {status}")
+
+        raw_ids = data[0] if data and data[0] else b""
+        msg_nums = raw_ids.split()
+
+        for msg_num in msg_nums:
+            fetch_status, msg_data = self._conn.fetch(msg_num, "(RFC822)")
+            if fetch_status != "OK" or not msg_data:
+                continue
+
+            raw_email: bytes | None = None
+            for item in msg_data:
+                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                    raw_email = bytes(item[1])
+                    break
+
+            if raw_email is None:
+                continue
+
+            parsed = parse_confirmation_email(raw_email)
+            if parsed is not None:
+                yield parsed
+
+    def fetch_confirmation_emails(
+        self,
+        *,
+        since: str | date | None = None,
+        limit: int | None = None,
+        mailbox: str = "INBOX",
+        sender: str = DIME_SENDER,
+    ) -> list[ConfirmationEmail]:
+        """Return up to ``limit`` matching Confirmation Note emails."""
+        if limit is not None and limit < 1:
+            raise ValueError("--limit must be a positive integer.")
+
+        results: list[ConfirmationEmail] = []
+        for confirmation in self.iter_confirmation_emails(
+            since=since,
+            mailbox=mailbox,
+            sender=sender,
+        ):
+            results.append(confirmation)
+            if limit is not None and len(results) >= limit:
+                break
+        return results

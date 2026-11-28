@@ -353,3 +353,124 @@ def test_processed_emails_idempotency() -> None:
         assert ledger.mark_email_processed("<msg-1@dime.co.th>", subject="Confirmation Note") is True
         assert ledger.is_email_processed("<msg-1@dime.co.th>") is True
         assert ledger.mark_email_processed("<msg-1@dime.co.th>", subject="Confirmation Note") is False
+
+
+def test_rew_trade_adds_shares_at_zero_cost_and_updates_avg_price() -> None:
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        # Standalone REW on a new ticker -> Active with $0 cost
+        assert ledger.record_trade(
+            _make_trade(
+                order_id="R001",
+                ticker="AAPL",
+                trade_date="2026-01-02",
+                trade_type="REW",
+                shares=0.25,
+                price_usd=200.0,
+                gross_usd=50.0,
+                fee_usd=0.0,
+                total_usd=50.0,
+                gross_thb=1700.0,
+                fee_thb=0.0,
+                total_thb=1700.0,
+            )
+        )
+        h_aapl = ledger.get_holding("AAPL")
+        assert h_aapl is not None
+        assert h_aapl.status == "Active"
+        assert h_aapl.current_shares == pytest.approx(0.25)
+        assert h_aapl.cost_usd == 0.0
+        assert h_aapl.cost_thb == 0.0
+        assert h_aapl.avg_price_usd == 0.0
+        assert h_aapl.avg_buy_fx == 0.0
+
+        # Existing BUY + REW -> adds shares at $0 cost, dilutes avg_price_usd, keeps cost & avg_buy_fx
+        ledger.record_trade(
+            _make_trade(
+                order_id="B001",
+                ticker="SCHG",
+                trade_date="2026-01-10",
+                trade_type="BUY",
+                shares=10.0,
+                price_usd=100.0,
+                gross_usd=1000.0,
+                fee_usd=0.0,
+                total_usd=1000.0,
+                gross_thb=34000.0,
+                fee_thb=0.0,
+                total_thb=34000.0,
+            )
+        )
+        ledger.record_trade(
+            _make_trade(
+                order_id="R002",
+                ticker="SCHG",
+                trade_date="2026-01-15",
+                trade_type="REW",
+                shares=2.5,
+                price_usd=105.0,
+                gross_usd=262.5,
+                fee_usd=0.0,
+                total_usd=262.5,
+                gross_thb=8925.0,
+                fee_thb=0.0,
+                total_thb=8925.0,
+            )
+        )
+        h_schg = ledger.get_holding("SCHG")
+        assert h_schg is not None
+        assert h_schg.status == "Active"
+        assert h_schg.current_shares == pytest.approx(12.5)
+        assert h_schg.cost_usd == pytest.approx(1000.0)
+        assert h_schg.cost_thb == pytest.approx(34000.0)
+        assert h_schg.avg_price_usd == pytest.approx(1000.0 / 12.5)
+        assert h_schg.avg_buy_fx == pytest.approx(34.0)
+
+
+def test_oversell_clamps_to_closed_and_emits_warning(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        ledger.record_trade(
+            _make_trade(
+                order_id="S001",
+                ticker="NVDA",
+                trade_date="2026-01-10",
+                trade_type="BUY",
+                shares=2.0,
+                price_usd=100.0,
+                gross_usd=200.0,
+                fee_usd=0.0,
+                total_usd=200.0,
+                gross_thb=6800.0,
+                fee_thb=0.0,
+                total_thb=6800.0,
+            )
+        )
+        with caplog.at_level(logging.WARNING, logger="src.ledger"):
+            ledger.record_trade(
+                _make_trade(
+                    order_id="S002",
+                    ticker="NVDA",
+                    trade_date="2026-01-12",
+                    trade_type="SELL",
+                    shares=2.5,  # oversells by 0.5 > FULL_EXIT_EPSILON
+                    price_usd=110.0,
+                    gross_usd=275.0,
+                    fee_usd=0.0,
+                    total_usd=275.0,
+                    gross_thb=9350.0,
+                    fee_thb=0.0,
+                    total_thb=9350.0,
+                )
+            )
+
+        holding = ledger.get_holding("NVDA")
+        assert holding is not None
+        assert holding.status == "Closed"
+        assert holding.current_shares == 0.0
+        assert holding.cost_usd == 0.0
+        assert holding.cost_thb == 0.0
+        assert holding.avg_price_usd == 0.0
+        assert holding.avg_buy_fx == 0.0
+        assert any("Oversell detected for NVDA" in rec.message for rec in caplog.records)
+

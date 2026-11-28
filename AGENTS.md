@@ -55,6 +55,7 @@ INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gro
 ### Critical PDF Extraction Rule
 - **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
 - If a PDF is password-protected (`reader.is_encrypted`), decrypt in-memory first (e.g., via `pikepdf` or `pypdf` into `BytesIO`) using `DIME_PDF_PASSWORD`, then open with `pdfplumber`.
+- Silence `pdfminer` stderr spam with `logging.getLogger("pdfminer").setLevel(logging.ERROR)`.
 
 ### Confirmation Note (`Order History`) Layout
 Each trade row spans 2 lines in `pdfplumber` output:
@@ -82,12 +83,13 @@ CREATE TABLE IF NOT EXISTS trades (
   order_id TEXT NOT NULL,
   ticker TEXT NOT NULL,
   trade_date TEXT NOT NULL,             -- YYYY-MM-DD
-  trade_type TEXT NOT NULL,             -- BUY, SELL, DIVIDEND
+  trade_type TEXT NOT NULL,             -- BUY, SELL, REW, DIVIDEND
   shares REAL NOT NULL,
   price_usd REAL NOT NULL,
   gross_usd REAL NOT NULL,
   fee_usd REAL NOT NULL,
   total_usd REAL NOT NULL,
+  gross_thb REAL NOT NULL,
   total_thb REAL NOT NULL,
   fee_thb REAL NOT NULL,
   fx_rate_at_buy REAL NOT NULL,         -- total_thb / total_usd
@@ -123,12 +125,17 @@ CREATE TABLE IF NOT EXISTS holdings (
      - `cost_thb += trade_cost_thb`
      - `avg_price_usd = cost_usd / current_shares`
      - `avg_buy_fx = cost_thb / cost_usd`
+   - On `REW` (reward shares):
+     - `current_shares += shares` (at `$0` / `฿0` cost)
+     - `avg_price_usd = cost_usd / current_shares`
+     - `avg_buy_fx = cost_thb / cost_usd` (if `cost_usd > 0`, else `0`)
+     - `status = 'Active'`
    - On `SELL`:
      - `cost_usd -= shares * avg_price_usd`
      - `cost_thb -= shares * avg_price_usd * avg_buy_fx`
      - `current_shares -= shares`
      - (`avg_price_usd` and `avg_buy_fx` remain unchanged on partial sells.)
-   - **Full Exit Guard:** If `abs(current_shares) < 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'`. Never delete closed rows (preserves `Trade Logs` relations).
+   - **Full Exit Guard:** If `current_shares <= 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'` (and emit a warning log if `current_shares < -1e-6`). Never delete closed rows (preserves `Trade Logs` relations).
 3. **FX Gain/Loss Decomposition (Live Sync):**
    - `Value ($) = current_shares * live_price_usd`
    - `Value (฿) = Value ($) * live_usd_thb`
@@ -207,3 +214,30 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 2. **Milestone 2 — Gmail Ingestion & Backfill:** `gmail_client.py` (IMAP + App Password), `sync_trades.py`, `backfill.py` (with `--dry-run`).
 3. **Milestone 3 — Market Data & Notion Sync:** `market_data.py` (`yfinance` + `USDTHB=X`), `notion_sync.py`, `sync_prices.py`, `sync_history.py`.
 4. **Milestone 4 — Monthly Statement Reconciler (Optional):** Parse `Monthly Statement` PDFs to cross-check share counts and update `KKP NDQ100-UH-E` (`Mutual Fund`).
+
+---
+
+## 9. Continuous Working Memory
+
+> **Update Often:** Append to this section every time you edit code, finish a milestone, fix a bug, or discover a quirk/gotcha (PDF edge cases, Notion API behavior, accounting nuances, or test findings). Keep entries concise, factual, and date-stamped so future sessions start with full context.
+
+### 2026-11-28 — Workspace Setup & Milestone 1 (Core Ledger + PDF Parser)
+- **Implemented:** `.gitignore` (ignores `.env`, `data/`, `.venv/`, `__pycache__/`, `.pytest_cache/`, `*.py[cod]`), `requirements.txt` (`pdfplumber`, `pypdf`, `python-dotenv`, `pytest`, `yfinance`, `httpx`), `src/__init__.py`, `src/config.py`, `src/dime_parser.py`, `src/ledger.py`, `tests/test_parser.py`, `tests/test_ledger.py`.
+- **Key Design Decisions:**
+  - Added `gross_thb REAL NOT NULL` to SQLite `trades` (plus a `PRAGMA table_info` migration check) so `INCLUDE_FEES_IN_COST=false` cleanly uses `gross_thb` alongside `gross_usd`.
+  - `Ledger.record_trade()` uses idempotent `INSERT OR IGNORE` on `PRIMARY KEY (order_id, ticker)` and triggers `recompute_holding(ticker)` which replays all trades ordered by `trade_date ASC, order_id ASC` (making backfills 100% order-independent).
+  - `compute_position_valuation()` computes zero-drift USD/THB values and verifies `Stock P/L (฿) + FX P/L (฿) == Value (฿) - Cost (฿)`.
+- **Audit Findings (Real `dimebuy.pdf` passed):**
+  - Added `REW` (reward shares) support in `src/ledger.py`: adds shares at `$0` / `฿0` cost, updates `avg_price_usd`, preserves `avg_buy_fx` (or `0.0` if `cost_usd == 0`), and sets `status = 'Active'`.
+  - Tightened `SELL` full-exit guard to `current_shares <= 1e-6` (clamping to `0` and `Closed`) and added a warning log whenever `current_shares < -1e-6` (oversell).
+  - Silenced noisy `pdfminer` stderr logs in `src/dime_parser.py` via `logging.getLogger("pdfminer").setLevel(logging.ERROR)`.
+
+### 2026-11-28 — Milestone 2 (Gmail IMAP → SQLite & Backfill)
+- **Implemented:** `src/gmail_client.py`, `src/sync_trades.py`, `src/backfill.py`, `tests/test_gmail_sync.py`.
+- **Key Design Decisions:**
+  - `GmailClient` opens `INBOX` read-only (`readonly=True`), searches via `FROM "no-reply@dime.co.th"` (plus locale-independent `SINCE DD-Mon-YYYY` when `--since` is passed), decodes RFC 2047 UTF-8/MIME headers (`Confirmation Note` or `ใบยืนยันการซื้อขาย`), and extracts all `.pdf` / `application/pdf` attachments while ignoring Monthly Statements and non-PDF attachments.
+  - `--dry-run` uses `Ledger.open_dry_run_copy()` (`sqlite3` URI `mode=ro` + `backup()` into `:memory:`) so zero writes happen to disk and nonexistent DB paths aren't created, while still previewing exact weighted-average holdings.
+  - `sync_trades.py` supports `--dry-run`, `--limit N`, `--since YYYY-MM-DD`, `--db`, and `--mailbox`; failed PDF parses are logged and NOT marked in `processed_emails` so they can be retried.
+  - `backfill.py` wraps full historical sync and prints a cross-check holdings table (`ticker`, `current_shares`, `avg_price_usd`, `cost_usd`, `cost_thb`, `avg_buy_fx`, `status`) for verification against `Dimemonth.pdf`.
+- **Verification:** All 19 `pytest` tests pass locally (mocked IMAP, no live Gmail/Notion calls). Next up: Milestone 3 (`market_data.py`, `notion_sync.py`, `sync_prices.py`, `sync_history.py`).
+

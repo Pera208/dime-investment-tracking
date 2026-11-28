@@ -9,6 +9,7 @@ Critical extraction rule (see AGENTS.md):
 from __future__ import annotations
 
 import io
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +18,8 @@ from typing import BinaryIO
 
 import pdfplumber
 from pypdf import PdfReader, PdfWriter
+
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 
 class DimeParseError(ValueError):

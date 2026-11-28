@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from src.dime_parser import ParsedTrade
+
+logger = logging.getLogger(__name__)
 
 FULL_EXIT_EPSILON = 1e-6
 
@@ -248,6 +251,26 @@ class Ledger:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    @classmethod
+    def open_dry_run_copy(
+        cls,
+        db_path: str | Path = "data/portfolio.db",
+        *,
+        include_fees_in_cost: bool = True,
+    ) -> Ledger:
+        """Return an in-memory copy of an existing SQLite DB without ever writing to disk."""
+        mem_ledger = cls(":memory:", include_fees_in_cost=include_fees_in_cost)
+        if str(db_path) != ":memory:":
+            resolved = Path(db_path).resolve()
+            if resolved.exists():
+                src_conn = sqlite3.connect(f"file:{resolved.as_posix()}?mode=ro", uri=True)
+                try:
+                    src_conn.backup(mem_ledger.conn)
+                finally:
+                    src_conn.close()
+                mem_ledger._init_schema()
+        return mem_ledger
+
     # ------------------------------------------------------------------
     # Processed email tracking
     # ------------------------------------------------------------------
@@ -397,12 +420,29 @@ class Ledger:
                 avg_buy_fx = cost_thb / cost_usd if cost_usd > 0 else 0.0
                 status = "Active"
 
+            elif trade_type == "REW":
+                current_shares += shares
+                avg_price_usd = cost_usd / current_shares if current_shares > 0 else 0.0
+                avg_buy_fx = cost_thb / cost_usd if cost_usd > 0 else 0.0
+                status = "Active"
+
             elif trade_type == "SELL":
                 cost_usd -= shares * avg_price_usd
                 cost_thb -= shares * avg_price_usd * avg_buy_fx
                 current_shares -= shares
 
-                if abs(current_shares) < FULL_EXIT_EPSILON:
+                if current_shares < -FULL_EXIT_EPSILON:
+                    logger.warning(
+                        "Oversell detected for %s (order_id=%s, trade_date=%s): "
+                        "remaining shares %.8f < -%g; clamping to 0 and marking Closed.",
+                        clean_ticker,
+                        row["order_id"],
+                        row["trade_date"],
+                        current_shares,
+                        FULL_EXIT_EPSILON,
+                    )
+
+                if current_shares <= FULL_EXIT_EPSILON:
                     current_shares = 0.0
                     cost_usd = 0.0
                     cost_thb = 0.0

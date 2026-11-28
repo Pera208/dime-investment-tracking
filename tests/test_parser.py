@@ -145,3 +145,10 @@ def test_decrypt_pdf_bytes_handles_encrypted_and_unencrypted_pdfs() -> None:
 
     # extract_pdf_text should succeed via pdfplumber on decrypted blank PDF
     assert extract_pdf_text(encrypted_pdf, password="secret123") == ""
+
+
+def test_pdfminer_logger_silenced_to_error() -> None:
+    import logging
+
+    assert logging.getLogger("pdfminer").level == logging.ERROR
+

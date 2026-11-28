@@ -54,10 +54,15 @@ _SUMMARY_STOP_RE = re.compile(
     r"^(?:total\s+(?:buy|sell)\b|order\s+summary\b|summary\s+of\b|net\s+settlement\b)",
     re.IGNORECASE,
 )
-_EFFECTIVE_DATE_RE = re.compile(
-    r"(?:effective\s+date|trade\s+date|วันที่ทำรายการ)\s*[:：]?\s*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})",
+_EFFECTIVE_DATE_LABEL_RE = re.compile(
+    r"(?:effective\s*date|trade\s*date|วันที่ทำรายการ)",
     re.IGNORECASE,
 )
+_EFFECTIVE_DATE_INLINE_RE = re.compile(
+    r"(?:effective\s*date|trade\s*date|วันที่ทำรายการ)\s*[:：]?\s*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
+_ANY_DATE_RE = re.compile(r"\b(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\b")
 
 # Line 1: Order ID, DD/MM/YYYY, Type, Ticker, Unit, Unit Price, Currency,
 #         Gross USD, Fee incl. VAT USD, Withholding Tax USD, Total USD
@@ -199,14 +204,16 @@ _STATEMENT_FX_RE = re.compile(
     r"(?:USD\s*/\s*THB\s*[:=]?\s*|1\s*USD\s*=\s*|Exchange\s+Rate[^0-9]{0,20})([0-9]{2}\.[0-9]+)",
     re.IGNORECASE,
 )
-_CASH_BALANCE_RE = re.compile(
-    rf"(?:cash\s+balance(?:\s*\(USD\))?|ending\s+cash(?:\s+balance)?|เงินสดคงเหลือ)"
-    rf"[^\n0-9]{{0,40}}\$?(?P<amount>{_NUM})(?:\s*USD)?",
+_CASH_BALANCE_LABEL_RE = re.compile(
+    r"(?:cash\s*balance|ccaasshh\s*bbaallaannccee|ending\s*cash(?:\s*balance)?|เงินสดคงเหลือ)",
+    re.IGNORECASE,
+)
+_USD_AMOUNT_RE = re.compile(
+    rf"\$?(?P<amount>{_NUM})\s*USD(?![A-Za-z])",
     re.IGNORECASE,
 )
 _CUMULATIVE_DIVIDENDS_RE = re.compile(
-    rf"(?:cumulative\s+dividends?|total\s+dividends?|dividends?\s+received|เงินปันผลสะสม|เงินปันผลรวม)"
-    rf"[^\n0-9]{{0,40}}\$?(?P<amount>{_NUM})(?:\s*USD)?",
+    rf"(?:เงินปันผล[^\d]*|dividends?[^\d]*)(?P<amount>{_NUM})\s*USD(?![A-Za-z])",
     re.IGNORECASE,
 )
 _EN_MONTH_MAP: dict[str, int] = {
@@ -435,13 +442,35 @@ def extract_pdf_text(
     return "\n".join(p for p in pages if p)
 
 
+def _extract_effective_date(lines: Sequence[str]) -> str | None:
+    """Extract Effective Date from same line or the non-empty line immediately preceding the label."""
+    for idx, line in enumerate(lines):
+        if not line:
+            continue
+        inline_match = _EFFECTIVE_DATE_INLINE_RE.search(line)
+        if inline_match:
+            return _parse_dime_date(inline_match.group(1))
+        if _EFFECTIVE_DATE_LABEL_RE.search(line):
+            # Look at the immediately preceding non-empty line (e.g., "16/11/2026 17/11/2026"
+            # above "EffectiveDate IssueDate")
+            prev_idx = idx - 1
+            while prev_idx >= 0 and not lines[prev_idx]:
+                prev_idx -= 1
+            if prev_idx >= 0:
+                date_match = _ANY_DATE_RE.search(lines[prev_idx])
+                if date_match:
+                    return _parse_dime_date(date_match.group(1))
+    return None
+
+
 def parse_confirmation_text(text: str) -> list[ParsedTrade]:
     """Parse all 2-line Order History entries from extracted confirmation text.
 
     - Maps ``SEL`` -> ``SELL`` and normalizes ``BUY`` -> ``BUY``.
     - Strips/ignores the ``[Exchange]`` prefix on line 2.
-    - Uses ``Effective Date`` from the PDF header when present (falling back to
-      each row's ``Settlement Date``) so T+1 settlement doesn't misalign with ex-split dates.
+    - Uses ``Effective Date`` from the PDF header when present (either on the same line
+      or on the line immediately before ``EffectiveDate``, falling back to each row's
+      ``Settlement Date``) so T+1 settlement doesn't misalign with ex-split dates.
     - Disambiguates same-PDF partial fills sharing ``(order_id, ticker)`` by appending
       ``#<idx>`` (e.g., ``013156#2``) on subsequent fills so ``INSERT OR IGNORE`` never
       silently drops a partial fill.
@@ -450,10 +479,7 @@ def parse_confirmation_text(text: str) -> list[ParsedTrade]:
     """
     lines = [line.strip() for line in text.splitlines()]
 
-    effective_date_iso: str | None = None
-    eff_match = _EFFECTIVE_DATE_RE.search(text)
-    if eff_match:
-        effective_date_iso = _parse_dime_date(eff_match.group(1))
+    effective_date_iso = _extract_effective_date(lines)
 
     has_order_history_header = any(_ORDER_HISTORY_HEADER_RE.search(line) for line in lines)
     in_order_history = not has_order_history_header
@@ -691,6 +717,35 @@ def _parse_offshore_holdings_from_text(
     return results
 
 
+def _extract_cash_balance_usd(text: str) -> float | None:
+    """Extract Cash Balance (USD) from the same line or the next non-empty line after Cash\\s*Balance."""
+    lines = [line.strip() for line in text.splitlines()]
+    total_lines = len(lines)
+
+    for idx, line in enumerate(lines):
+        if not line:
+            continue
+        label_match = _CASH_BALANCE_LABEL_RE.search(line)
+        if not label_match:
+            continue
+
+        # 1. Check same line after the Cash Balance label
+        same_line_match = _USD_AMOUNT_RE.search(line[label_match.end() :])
+        if same_line_match:
+            return _parse_number(same_line_match.group("amount"))
+
+        # 2. Check the next non-empty line (e.g., "...//CCaasshhBBaallaannccee" followed by "306.14USD")
+        next_idx = idx + 1
+        while next_idx < total_lines and not lines[next_idx]:
+            next_idx += 1
+        if next_idx < total_lines:
+            next_line_match = _USD_AMOUNT_RE.search(lines[next_idx])
+            if next_line_match:
+                return _parse_number(next_line_match.group("amount"))
+
+    return None
+
+
 def _parse_cash_and_dividends(pages: Sequence[str], full_text: str) -> tuple[float | None, float | None]:
     """Extract Cash Balance (USD) and Cumulative Dividends (USD), preferring Page 3."""
     search_sources: list[str] = []
@@ -703,9 +758,7 @@ def _parse_cash_and_dividends(pages: Sequence[str], full_text: str) -> tuple[flo
 
     for source in search_sources:
         if cash_usd is None:
-            m_cash = _CASH_BALANCE_RE.search(source)
-            if m_cash:
-                cash_usd = _parse_number(m_cash.group("amount"))
+            cash_usd = _extract_cash_balance_usd(source)
         if cum_div_usd is None:
             m_div = _CUMULATIVE_DIVIDENDS_RE.search(source)
             if m_div:

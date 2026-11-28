@@ -292,4 +292,55 @@ def test_parse_monthly_statement_page3_cash_and_dividends_including_faux_bold() 
     assert parsed.cumulative_dividends_usd == pytest.approx(140.48)
 
 
+def test_parse_real_dime_spaceless_cash_balance_and_thai_cumulative_dividends() -> None:
+    from src.dime_parser import parse_monthly_statement_pages
+
+    pages = [
+        "KKP Dime! Monthly Statement\nPeriod: Nov 2026\nUSD/THB: 33.70\n",
+        "Mutual Fund Portfolio\n",
+        # Page 3 exact spaceless Dime! pdfplumber snippets:
+        # 1) Faux-bold spaceless CashBalance followed by next-line 306.14USD
+        # 2) Thai cumulative dividends parenthetical with no spaces around 140.48USD
+        (
+            "Offshore Securities Account Monthly Statement\n"
+            "...//CCaasshhBBaallaannccee\n"
+            "306.14USD\n"
+            "(ไม่รวมเงินปันผลตั้งแต่ลงทุน140.48USD≈4,714.13THB)\n"
+        ),
+        "Thai Equities\n",
+        "Offshore Securities Portfolio\n",
+    ]
+    parsed = parse_monthly_statement_pages(pages)
+    assert parsed.cash_usd == pytest.approx(306.14)
+    assert parsed.cumulative_dividends_usd == pytest.approx(140.48)
+
+    # Also verify full-line faux-bold token (e.g., ยยออดดเเงงิินนสสดด//CCaasshhBBaallaannccee -> ยอดเงินสด/CashBalance)
+    pages_full_bold = [
+        "KKP Dime! Monthly Statement\nPeriod: Nov 2026\n",
+        "Mutual Fund Portfolio\n",
+        "ยยออดดเเงงิินนสสดด//CCaasshhBBaallaannccee\n\n330066..1144UUSSDD\n",
+    ]
+    parsed_full_bold = parse_monthly_statement_pages(pages_full_bold)
+    assert parsed_full_bold.cash_usd == pytest.approx(306.14)
+
+
+def test_parse_confirmation_effective_date_on_preceding_line_before_spaceless_label() -> None:
+    # Exact Dime! Confirmation Note Page 1 layout where dates sit immediately above "EffectiveDate IssueDate"
+    sample = (
+        "KKP Dime! Securities Co., Ltd.\n"
+        "Confirmation Note\n"
+        "16/11/2026 17/11/2026\n"
+        "EffectiveDate IssueDate\n"
+        "Order History\n"
+        "013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05\n"
+        "[ARCX] 4,952.24 8.10 0.00 4,960.33\n"
+    )
+    trades = parse_confirmation_text(sample)
+    assert len(trades) == 1
+    assert trades[0].trade_date == "2026-11-16"
+    assert trades[0].order_id == "013156"
+    assert trades[0].ticker == "SCHG"
+
+
+
 

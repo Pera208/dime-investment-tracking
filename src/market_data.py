@@ -53,6 +53,16 @@ class TickerMetadata:
     favicon_url: str | None
 
 
+@dataclass(frozen=True)
+class StockSplitEvent:
+    """A stock split event fetched from Yahoo Finance ``yf.Ticker(yahoo_sym).splits``."""
+
+    ticker: str  # Original Dime! / Notion ticker (e.g., SNDK, BRK.B)
+    yahoo_ticker: str  # Normalized Yahoo symbol (e.g., SNDK, BRK-B)
+    split_date: str  # ISO YYYY-MM-DD
+    ratio: float
+
+
 def to_yahoo_ticker(ticker: str) -> str:
     """Normalize Dime!/Notion ticker to Yahoo Finance format (e.g. BRK.B -> BRK-B)."""
     return ticker.strip().upper().replace(".", "-")
@@ -119,6 +129,74 @@ def fetch_ticker_metadata(
         asset_type=asset_type,
         favicon_url=favicon_url,
     )
+
+
+def _format_split_date(raw_key: Any) -> str | None:
+    if hasattr(raw_key, "strftime"):
+        return str(raw_key.strftime("%Y-%m-%d"))
+    text = str(raw_key).strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return None
+
+
+def fetch_stock_splits(
+    ticker: str,
+    *,
+    since_date: str | None = None,
+    ticker_factory: Callable[[str], Any] | None = None,
+) -> list[StockSplitEvent]:
+    """Fetch stock split events for ``ticker`` via ``yf.Ticker(yahoo_sym).splits``.
+
+    When ``since_date`` (ISO ``YYYY-MM-DD``) is provided, only returns splits with
+    ``split_date > since_date`` (i.e., after the ticker's earliest trade date).
+    """
+    clean = ticker.strip().upper()
+    yahoo_sym = to_yahoo_ticker(clean)
+    factory = ticker_factory or yf.Ticker
+
+    try:
+        splits_obj = factory(yahoo_sym).splits
+    except Exception as exc:
+        logger.warning("Failed to fetch yfinance splits for %s (%s): %s", clean, yahoo_sym, exc)
+        return []
+
+    if splits_obj is None:
+        return []
+
+    items_iterable: Iterable[tuple[Any, Any]]
+    if isinstance(splits_obj, Mapping):
+        items_iterable = splits_obj.items()
+    elif hasattr(splits_obj, "items"):
+        items_iterable = splits_obj.items()
+    else:
+        return []
+
+    cutoff = since_date.strip() if since_date else None
+    events: list[StockSplitEvent] = []
+    for raw_date, raw_ratio in items_iterable:
+        split_date = _format_split_date(raw_date)
+        if not split_date:
+            continue
+        if cutoff is not None and split_date <= cutoff:
+            continue
+        try:
+            ratio = float(raw_ratio)
+        except (TypeError, ValueError):
+            continue
+        if ratio != ratio or ratio <= 0 or abs(ratio - 1.0) <= 1e-9:
+            continue
+        events.append(
+            StockSplitEvent(
+                ticker=clean,
+                yahoo_ticker=yahoo_sym,
+                split_date=split_date,
+                ratio=ratio,
+            )
+        )
+
+    events.sort(key=lambda e: e.split_date)
+    return events
 
 
 def _extract_valid_closes(df: Any, yahoo_symbol: str, *, single_symbol: bool) -> list[float]:

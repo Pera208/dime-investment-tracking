@@ -482,3 +482,75 @@ def test_oversell_clamps_to_closed_and_emits_warning(caplog: pytest.LogCaptureFi
         assert holding.avg_buy_fx == 0.0
         assert any("Oversell detected for NVDA" in rec.message for rec in caplog.records)
 
+
+def test_sndk_8_to_1_stock_split_math_and_chronological_replay() -> None:
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        # Pre-split BUY: 0.0406154 shares of SNDK for $10.00 USD / ฿340.00 THB
+        ledger.record_trade(
+            _make_trade(
+                order_id="SNDK-001",
+                ticker="SNDK",
+                trade_date="2026-10-15",
+                trade_type="BUY",
+                shares=0.0406154,
+                price_usd=245.72,
+                gross_usd=9.98,
+                fee_usd=0.02,
+                total_usd=10.00,
+                gross_thb=339.32,
+                fee_thb=0.68,
+                total_thb=340.00,
+            ),
+            asset_type="Individual Stock",
+        )
+
+        before = ledger.get_holding("SNDK")
+        assert before is not None
+        assert before.current_shares == pytest.approx(0.0406154)
+        assert before.cost_usd == pytest.approx(10.00)
+        assert before.cost_thb == pytest.approx(340.00)
+        pre_avg_price = 10.00 / 0.0406154
+        assert before.avg_price_usd == pytest.approx(pre_avg_price)
+        assert before.avg_buy_fx == pytest.approx(34.0)
+
+        # Apply 8:1 forward split on 2026-11-20
+        assert ledger.record_split("SNDK", "2026-11-20", 8.0) is True
+        # Idempotent: recording the exact same split again returns False
+        assert ledger.record_split("SNDK", "2026-11-20", 8.0) is False
+
+        after = ledger.get_holding("SNDK")
+        assert after is not None
+        assert after.status == "Active"
+        assert after.current_shares == pytest.approx(0.3249232)  # 0.0406154 * 8
+        assert after.cost_usd == pytest.approx(10.00)            # cost_usd unchanged
+        assert after.cost_thb == pytest.approx(340.00)           # cost_thb unchanged
+        assert after.avg_price_usd == pytest.approx(pre_avg_price / 8.0)
+        assert after.avg_buy_fx == pytest.approx(34.0)
+        assert ledger.get_earliest_trade_date("SNDK") == "2026-10-15"
+        assert len(ledger.get_splits("SNDK")) == 1
+
+        # Post-split BUY on 2026-11-25 is NOT multiplied by the earlier 2026-11-20 split
+        ledger.record_trade(
+            _make_trade(
+                order_id="SNDK-002",
+                ticker="SNDK",
+                trade_date="2026-11-25",
+                trade_type="BUY",
+                shares=0.6750768,
+                price_usd=30.00,
+                gross_usd=20.25,
+                fee_usd=0.05,
+                total_usd=20.30,
+                gross_thb=688.50,
+                fee_thb=1.70,
+                total_thb=690.20,
+            )
+        )
+        after_second_buy = ledger.get_holding("SNDK")
+        assert after_second_buy is not None
+        assert after_second_buy.current_shares == pytest.approx(1.0)
+        assert after_second_buy.cost_usd == pytest.approx(30.30)
+        assert after_second_buy.cost_thb == pytest.approx(1030.20)
+        assert after_second_buy.avg_price_usd == pytest.approx(30.30)
+
+

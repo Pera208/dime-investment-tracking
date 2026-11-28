@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from src.config import Config, load_config
 from src.ledger import HoldingRecord, Ledger
-from src.market_data import GOLD_TICKER, MarketSnapshot, fetch_market_data
+from src.market_data import GOLD_TICKER, MarketSnapshot, StockSplitEvent, fetch_market_data
 from src.notion_sync import (
     LIVE_PRICED_ASSET_TYPES,
     NotionHoldingPage,
@@ -34,6 +34,7 @@ from src.notion_sync import (
     build_kpi_card_properties,
     diff_notion_properties,
 )
+from src.sync_splits import SplitSyncResult, run_sync_splits
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ class PriceSyncResult:
     total_pl_pct: float = 0.0
     today_change_usd: float = 0.0
     today_change_pct: float = 0.0
+    split_sync: SplitSyncResult | None = None
 
 
 def is_eligible_for_price_sync(page: NotionHoldingPage) -> bool:
@@ -213,9 +215,11 @@ def run_sync_prices(
     *,
     dry_run: bool = False,
     force: bool = False,
+    sync_splits: bool = False,
     db_path: str | Path | None = None,
     notion_client: NotionSyncClient | None = None,
     market_fetcher: Callable[..., MarketSnapshot] | None = None,
+    splits_fetcher: Callable[..., list[StockSplitEvent]] | None = None,
     now_ict: datetime | None = None,
 ) -> PriceSyncResult:
     """Fetch live US stock/ETF & Gold prices + USD/THB and update eligible Notion holdings + KPI cards.
@@ -248,11 +252,6 @@ def run_sync_prices(
         raise ValueError("Missing NOTION_HOLDINGS_DB_ID in environment / .env.")
 
     target_db = Path(db_path) if db_path is not None else config.db_path
-    local_holdings = _load_local_holdings_map(
-        target_db,
-        include_fees_in_cost=config.include_fees_in_cost,
-    )
-
     notion_ctx = (
         nullcontext(notion_client)
         if notion_client is not None
@@ -261,6 +260,21 @@ def run_sync_prices(
     fetch_fn = market_fetcher or fetch_market_data
 
     with notion_ctx as notion:
+        split_sync_res: SplitSyncResult | None = None
+        if sync_splits:
+            split_sync_res = run_sync_splits(
+                config,
+                dry_run=dry_run,
+                db_path=target_db,
+                sync_notion=True,
+                notion_client=notion,
+                splits_fetcher=splits_fetcher,
+            )
+
+        local_holdings = _load_local_holdings_map(
+            target_db,
+            include_fees_in_cost=config.include_fees_in_cost,
+        )
         all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
 
         eligible_pages: list[NotionHoldingPage] = []
@@ -281,6 +295,7 @@ def run_sync_prices(
             synced_at_ict=sync_iso,
             skipped_ineligible_tickers=skipped_ineligible,
             missing_quote_tickers=list(snapshot.missing_tickers),
+            split_sync=split_sync_res,
         )
 
         prev_portfolio_value_usd = 0.0
@@ -513,6 +528,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run outside NY market hours (Mon–Fri 09:30–16:30 ET) and refresh KPI Card #4.",
     )
     parser.add_argument(
+        "--sync-splits",
+        action="store_true",
+        help="Check yfinance for stock splits on active US holdings and patch Notion before pricing.",
+    )
+    parser.add_argument(
         "--db",
         type=Path,
         default=None,
@@ -525,7 +545,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = build_arg_parser().parse_args(argv)
     config = load_config()
-    result = run_sync_prices(config, dry_run=args.dry_run, force=args.force, db_path=args.db)
+    result = run_sync_prices(
+        config,
+        dry_run=args.dry_run,
+        force=args.force,
+        sync_splits=args.sync_splits,
+        db_path=args.db,
+    )
     print(format_price_sync_summary(result))
     return 0
 

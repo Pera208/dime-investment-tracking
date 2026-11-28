@@ -302,6 +302,7 @@ def run_sync_monthly(
     dry_run: bool = False,
     pdf_path: str | Path | None = None,
     since: str | date | None = None,
+    scan_all: bool = False,
     db_path: str | Path | None = None,
     mailbox: str = "INBOX",
     gmail_client: GmailClient | None = None,
@@ -309,7 +310,12 @@ def run_sync_monthly(
     fx_fetcher: Callable[[], float] | None = None,
     now_ict: datetime | None = None,
 ) -> MonthlySyncResult:
-    """Parse Dime! Monthly Statement PDF(s), sync Mutual Funds to Notion, and reconcile US shares."""
+    """Parse Dime! Monthly Statement PDF(s), sync Mutual Funds to Notion, and reconcile US shares.
+
+    By default (``scan_all=False``), only the most recent Monthly Statement email is
+    inspected so older historical statements do not trigger false share discrepancies
+    against current SQLite holdings. Pass ``scan_all=True`` (``--all``) to scan older ones.
+    """
     since_date = _validate_since(since)
     sync_time = (now_ict or datetime.now(ICT_TZ)).astimezone(ICT_TZ)
     sync_iso = sync_time.isoformat(timespec="seconds")
@@ -333,6 +339,7 @@ def run_sync_monthly(
     with ledger_ctx as ledger:
         if pdf_path is not None:
             path = Path(pdf_path)
+            logger.info("Using local Monthly Statement PDF: %s", path.name)
             try:
                 stmt = dime_parser.parse_monthly_statement_pdf(
                     path,
@@ -351,9 +358,16 @@ def run_sync_monthly(
                 else GmailClient(config.gmail_address, config.gmail_app_password)
             )
 
-            def _handle_skipped(_message_id: str, _subject: str) -> None:
+            def _handle_skipped(message_id: str, subject: str) -> None:
                 result.emails_matched += 1
                 result.emails_skipped += 1
+                if not scan_all:
+                    logger.info(
+                        "Latest Monthly Statement email already processed: %r (%s); "
+                        "skipping older statements (pass --all to scan older ones).",
+                        subject,
+                        message_id,
+                    )
 
             with client_ctx as client:
                 for email_msg in client.iter_monthly_statement_emails(
@@ -361,8 +375,16 @@ def run_sync_monthly(
                     mailbox=mailbox,
                     skip_message_ids=ledger.is_email_processed,
                     on_skipped=_handle_skipped,
+                    latest_only=not scan_all,
                 ):
                     result.emails_matched += 1
+                    pdf_names = ", ".join(a.filename for a in email_msg.attachments) or "(none)"
+                    logger.info(
+                        "Selected Monthly Statement email %r | PDF(s): %s",
+                        email_msg.subject,
+                        pdf_names,
+                    )
+
                     if ledger.is_email_processed(email_msg.message_id):
                         result.emails_skipped += 1
                         continue
@@ -548,6 +570,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional local Monthly Statement PDF path (skips Gmail IMAP fetch).",
     )
     parser.add_argument(
+        "--all",
+        dest="scan_all",
+        action="store_true",
+        help="Scan all unprocessed Monthly Statement emails instead of only the most recent one.",
+    )
+    parser.add_argument(
         "--since",
         type=str,
         default=None,
@@ -577,6 +605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
         pdf_path=args.pdf,
         since=args.since,
+        scan_all=args.scan_all,
         db_path=args.db,
         mailbox=args.mailbox,
     )

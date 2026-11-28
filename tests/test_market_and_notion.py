@@ -1073,3 +1073,161 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
         )
     assert r_same.action == "UNCHANGED"
     assert writes == []
+
+
+def test_fetch_stock_splits_filters_since_date_and_maps_brk_b() -> None:
+    from src.market_data import fetch_stock_splits
+
+    seen_symbols: list[str] = []
+
+    class _FakeTicker:
+        def __init__(self, sym: str) -> None:
+            seen_symbols.append(sym)
+            self.splits = pd.Series(
+                [10.0, 1.0, 8.0],
+                index=pd.to_datetime(["2024-06-10", "2026-11-01", "2026-11-20"]),
+            )
+
+    events = fetch_stock_splits("BRK.B", since_date="2026-10-15", ticker_factory=_FakeTicker)
+    assert seen_symbols == ["BRK-B"]
+    assert len(events) == 1
+    assert events[0].ticker == "BRK.B"
+    assert events[0].yahoo_ticker == "BRK-B"
+    assert events[0].split_date == "2026-11-20"
+    assert events[0].ratio == pytest.approx(8.0)
+
+
+def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run(
+    tmp_path: Path,
+) -> None:
+    from src.market_data import StockSplitEvent
+    from src.sync_splits import format_split_sync_summary, run_sync_splits
+
+    cfg = _make_config(tmp_path)
+    with Ledger(cfg.db_path, include_fees_in_cost=True) as ledger:
+        ledger.record_trade(
+            TradeRecord(
+                order_id="SNDK-001",
+                ticker="SNDK",
+                trade_date="2026-10-15",
+                trade_type="BUY",
+                shares=0.0406154,
+                price_usd=245.72,
+                gross_usd=9.98,
+                fee_usd=0.02,
+                total_usd=10.00,
+                gross_thb=339.32,
+                total_thb=340.00,
+                fee_thb=0.68,
+                fx_rate_at_buy=34.0,
+            ),
+            asset_type="Individual Stock",
+        )
+
+    pre_avg_price = 10.00 / 0.0406154
+    post_shares = 0.0406154 * 8.0
+    post_avg_price = pre_avg_price / 8.0
+
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-sndk",
+            ticker="SNDK",
+            asset_type="Individual Stock",
+            status="Active",
+            shares=0.0406154,
+            avg_price=round(pre_avg_price, 4),
+            cost_usd=10.00,
+            current_price=35.0,
+            value_usd=1.42,
+            value_thb=48.0,
+        )
+    ]
+
+    recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.method == "PATCH":
+            body = json.loads(request.content.decode("utf-8"))
+            recorded_writes.append((request.method, request.url.path, body))
+            return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    def _fake_splits_fetcher(ticker: str, *, since_date: str | None = None) -> list[StockSplitEvent]:
+        if ticker == "SNDK" and since_date == "2026-10-15":
+            return [StockSplitEvent(ticker="SNDK", yahoo_ticker="SNDK", split_date="2026-11-20", ratio=8.0)]
+        return []
+
+    # 1. Dry-run: computes 0.3249232 shares & new avg price, but makes ZERO SQLite/Notion writes
+    http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http_dry, sleep_fn=lambda _: None) as notion:
+        dry_res = run_sync_splits(
+            cfg,
+            dry_run=True,
+            notion_client=notion,
+            splits_fetcher=_fake_splits_fetcher,
+        )
+
+    assert recorded_writes == []
+    assert dry_res.tickers_checked == 1
+    assert len(dry_res.new_splits) == 1
+    assert dry_res.new_splits[0].new_shares == pytest.approx(post_shares)
+    assert dry_res.new_splits[0].new_avg_price_usd == pytest.approx(post_avg_price)
+    assert dry_res.notion_updated_count == 1
+
+    # Verify SQLite was NOT modified during --dry-run
+    with Ledger(cfg.db_path) as ledger:
+        assert ledger.get_splits("SNDK") == []
+        h_before = ledger.get_holding("SNDK")
+        assert h_before is not None
+        assert h_before.current_shares == pytest.approx(0.0406154)
+
+    # 2. Live run: saves stock_splits, updates SQLite holding, and PATCHes ONLY Current Shares + Avg Price USD
+    http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http_live, sleep_fn=lambda _: None) as notion:
+        live_res = run_sync_splits(
+            cfg,
+            dry_run=False,
+            notion_client=notion,
+            splits_fetcher=_fake_splits_fetcher,
+        )
+
+    assert len(live_res.new_splits) == 1
+    assert live_res.notion_updated_count == 1
+    assert len(recorded_writes) == 1
+    method, path, body = recorded_writes[0]
+    assert method == "PATCH"
+    assert path == "/v1/pages/pg-sndk"
+    props = body["properties"]
+    assert set(props.keys()) == {"Current Shares", "Avg Price USD"}
+    assert props["Current Shares"]["number"] == pytest.approx(0.3249232)
+    assert props["Avg Price USD"]["number"] == pytest.approx(round(post_avg_price, 4))
+    assert "P/L ($)" not in props
+
+    with Ledger(cfg.db_path) as ledger:
+        assert len(ledger.get_splits("SNDK")) == 1
+        h_after = ledger.get_holding("SNDK")
+        assert h_after is not None
+        assert h_after.current_shares == pytest.approx(0.3249232)
+        assert h_after.cost_usd == pytest.approx(10.00)
+        assert h_after.cost_thb == pytest.approx(340.00)
+
+    # 3. Re-running live split sync is a clean no-op (already recorded in stock_splits)
+    recorded_writes.clear()
+    http_again = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http_again, sleep_fn=lambda _: None) as notion:
+        again_res = run_sync_splits(
+            cfg,
+            dry_run=False,
+            notion_client=notion,
+            splits_fetcher=_fake_splits_fetcher,
+        )
+    assert again_res.new_splits == []
+    assert again_res.notion_updated_count == 0
+    assert recorded_writes == []
+
+    summary = format_split_sync_summary(live_res)
+    assert "SNDK" in summary
+    assert "0.3249232" in summary
+

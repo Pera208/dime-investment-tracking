@@ -16,7 +16,7 @@ from src.config import Config, load_config
 from src.dime_parser import DimeParseError, ParsedTrade
 from src.gmail_client import GmailClient
 from src.ledger import HoldingRecord, Ledger
-from src.market_data import TickerMetadata, fetch_ticker_metadata
+from src.market_data import StockSplitEvent, TickerMetadata, fetch_ticker_metadata
 from src.notion_sync import (
     NotionHoldingPage,
     NotionSyncClient,
@@ -25,6 +25,7 @@ from src.notion_sync import (
     build_trade_log_properties,
     diff_notion_properties,
 )
+from src.sync_splits import AppliedSplit, sync_splits_in_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class SyncResult:
     updated_tickers: list[str] = field(default_factory=list)
     updated_holdings: list[HoldingRecord] = field(default_factory=list)
     all_holdings: list[HoldingRecord] = field(default_factory=list)
+    applied_splits: list[AppliedSplit] = field(default_factory=list)
     notion: NotionTradeSyncStats = field(default_factory=NotionTradeSyncStats)
     errors: list[str] = field(default_factory=list)
 
@@ -186,9 +188,11 @@ def run_sync_trades(
     db_path: str | Path | None = None,
     mailbox: str = "INBOX",
     sync_notion: bool = False,
+    sync_splits: bool = False,
     gmail_client: GmailClient | None = None,
     notion_client: NotionSyncClient | None = None,
     metadata_fetcher: Callable[[str], TickerMetadata] | None = None,
+    splits_fetcher: Callable[..., list[StockSplitEvent]] | None = None,
 ) -> SyncResult:
     """Fetch unprocessed Dime! confirmation emails, parse PDFs, and update SQLite (+ optional Notion).
 
@@ -314,6 +318,15 @@ def run_sync_trades(
             if limit is not None and result.emails_processed >= limit:
                 break
 
+        if sync_splits:
+            _checked, applied_splits, split_holdings = sync_splits_in_ledger(
+                ledger,
+                splits_fetcher=splits_fetcher,
+            )
+            result.applied_splits = applied_splits
+            for split_holding in split_holdings:
+                updated_ticker_set.add(split_holding.ticker)
+
         result.updated_tickers = sorted(updated_ticker_set)
         result.updated_holdings = [
             h
@@ -434,6 +447,16 @@ def format_sync_summary(result: SyncResult) -> str:
                 f"Total ${t.total_usd:,.2f} / ฿{t.total_thb:,.2f}"
             )
 
+    if result.applied_splits:
+        lines.append("")
+        lines.append("Stock Splits Applied:")
+        for sp in result.applied_splits:
+            lines.append(
+                f"  {sp.split_date} | {sp.ticker:<8} | {sp.ratio:g}:1 | "
+                f"Shares {sp.old_shares:.7f} -> {sp.new_shares:.7f} | "
+                f"Avg Price ${sp.old_avg_price_usd:,.4f} -> ${sp.new_avg_price_usd:,.4f}"
+            )
+
     if result.updated_holdings:
         lines.append("")
         lines.append("Updated Holdings:")
@@ -461,6 +484,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sync-notion",
         action="store_true",
         help="Also sync missing Dime Trade Logs and updated Dime Investment basis to Notion.",
+    )
+    parser.add_argument(
+        "--sync-splits",
+        action="store_true",
+        help="Also check yfinance for corporate stock splits on active US holdings.",
     )
     parser.add_argument(
         "--limit",
@@ -501,6 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         db_path=args.db,
         mailbox=args.mailbox,
         sync_notion=args.sync_notion,
+        sync_splits=args.sync_splits,
     )
     print(format_sync_summary(result))
     return 1 if result.errors else 0

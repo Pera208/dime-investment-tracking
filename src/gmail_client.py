@@ -232,6 +232,8 @@ class GmailClient:
         sender: str = DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
+        newest_first: bool = False,
+        latest_only: bool = False,
     ) -> Iterator[ConfirmationEmail]:
         if self._conn is None:
             self.connect()
@@ -251,6 +253,8 @@ class GmailClient:
 
         raw_ids = data[0] if data and data[0] else b""
         msg_nums = raw_ids.split()
+        if newest_first or latest_only:
+            msg_nums = list(reversed(msg_nums))
 
         for msg_num in msg_nums:
             # Phase 1: Lightweight header peek
@@ -271,6 +275,8 @@ class GmailClient:
             if header_message_id and _should_skip_message(header_message_id, skip_message_ids):
                 if on_skipped is not None:
                     on_skipped(header_message_id, subject)
+                if latest_only:
+                    return
                 continue
 
             # Phase 2: Full RFC822 download only for matching unprocessed emails
@@ -289,9 +295,13 @@ class GmailClient:
             if not header_message_id and _should_skip_message(parsed.message_id, skip_message_ids):
                 if on_skipped is not None:
                     on_skipped(parsed.message_id, parsed.subject)
+                if latest_only:
+                    return
                 continue
 
             yield parsed
+            if latest_only:
+                return
 
     def iter_confirmation_emails(
         self,
@@ -347,8 +357,9 @@ class GmailClient:
         sender: str = DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
+        latest_only: bool = False,
     ) -> Iterator[ConfirmationEmail]:
-        """Yield unprocessed Dime! Monthly Statement emails in mailbox order."""
+        """Yield unprocessed Dime! Monthly Statement emails (or only the most recent when ``latest_only=True``)."""
         return self._iter_matching_emails(
             subject_predicate=is_monthly_statement_subject,
             since=since,
@@ -356,6 +367,8 @@ class GmailClient:
             sender=sender,
             skip_message_ids=skip_message_ids,
             on_skipped=on_skipped,
+            newest_first=latest_only,
+            latest_only=latest_only,
         )
 
     def fetch_monthly_statement_emails(
@@ -367,8 +380,9 @@ class GmailClient:
         sender: str = DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
+        latest_only: bool = False,
     ) -> list[ConfirmationEmail]:
-        """Return up to ``limit`` matching unprocessed Monthly Statement emails."""
+        """Return matching unprocessed Monthly Statement emails."""
         if limit is not None and limit < 1:
             raise ValueError("--limit must be a positive integer.")
 
@@ -379,6 +393,7 @@ class GmailClient:
             sender=sender,
             skip_message_ids=skip_message_ids,
             on_skipped=on_skipped,
+            latest_only=latest_only,
         ):
             results.append(stmt)
             if limit is not None and len(results) >= limit:

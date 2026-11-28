@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS holdings (
   avg_buy_fx REAL NOT NULL DEFAULT 0,
   notion_page_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS stock_splits (
+  ticker TEXT NOT NULL,
+  split_date TEXT NOT NULL,
+  ratio REAL NOT NULL,
+  PRIMARY KEY (ticker, split_date)
+);
 """
 
 
@@ -89,6 +96,15 @@ class HoldingRecord:
     avg_price_usd: float
     avg_buy_fx: float
     notion_page_id: str | None = None
+
+
+@dataclass(frozen=True)
+class StockSplitRecord:
+    """Corporate stock split row stored in SQLite ``stock_splits`` table."""
+
+    ticker: str
+    split_date: str  # YYYY-MM-DD
+    ratio: float  # e.g., 8.0 for an 8:1 forward split
 
 
 @dataclass(frozen=True)
@@ -362,19 +378,98 @@ class Ledger:
 
         return inserted
 
+    # ------------------------------------------------------------------
+    # Stock splits
+    # ------------------------------------------------------------------
+
+    def record_split(
+        self,
+        ticker: str,
+        split_date: str,
+        ratio: float,
+        *,
+        recompute: bool = True,
+    ) -> bool:
+        """Idempotently record a stock split on (ticker, split_date) and recompute its holding.
+
+        Returns True if newly inserted, or False if already recorded.
+        """
+        clean_ticker = ticker.strip().upper()
+        clean_date = split_date.strip()
+        clean_ratio = float(ratio)
+        if not clean_ticker:
+            raise ValueError("Stock split ticker must not be empty.")
+        if clean_ratio <= 0:
+            raise ValueError(f"Stock split ratio must be positive, got {ratio!r}.")
+
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO stock_splits (ticker, split_date, ratio)
+                VALUES (?, ?, ?)
+                """,
+                (clean_ticker, clean_date, clean_ratio),
+            )
+            inserted = cursor.rowcount > 0
+
+        if inserted and recompute:
+            self.recompute_holding(clean_ticker)
+
+        return inserted
+
+    def get_splits(self, ticker: str | None = None) -> list[StockSplitRecord]:
+        if ticker is not None:
+            rows = self.conn.execute(
+                """
+                SELECT ticker, split_date, ratio
+                FROM stock_splits
+                WHERE ticker = ?
+                ORDER BY split_date ASC
+                """,
+                (ticker.strip().upper(),),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT ticker, split_date, ratio
+                FROM stock_splits
+                ORDER BY split_date ASC, ticker ASC
+                """
+            ).fetchall()
+
+        return [
+            StockSplitRecord(
+                ticker=row["ticker"],
+                split_date=row["split_date"],
+                ratio=float(row["ratio"]),
+            )
+            for row in rows
+        ]
+
+    def get_earliest_trade_date(self, ticker: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT MIN(trade_date) AS earliest FROM trades WHERE ticker = ?",
+            (ticker.strip().upper(),),
+        ).fetchone()
+        if row is None or not row["earliest"]:
+            return None
+        return str(row["earliest"])
+
     def recompute_holding(
         self,
         ticker: str,
         *,
         default_asset_type: str | None = None,
     ) -> HoldingRecord | None:
-        """Replay all trades for ``ticker`` ordered by (trade_date ASC, order_id ASC).
+        """Replay all trades and stock splits for ``ticker`` chronologically (date ASC).
 
-        Order-independent recomputation ensures out-of-order backfills yield
-        the exact same weighted-average cost basis and status as chronological ingestion.
+        On the same date, split events are applied before trades (ex-date split happens
+        before market open, so same-day trades are already denominated in post-split shares).
+        Order-independent recomputation ensures out-of-order backfills and newly discovered
+        splits yield exact weighted-average cost basis and share counts.
         """
         clean_ticker = ticker.strip().upper()
-        rows = self.conn.execute(
+        trade_rows = self.conn.execute(
             """
             SELECT *
             FROM trades
@@ -384,8 +479,27 @@ class Ledger:
             (clean_ticker,),
         ).fetchall()
 
-        if not rows:
+        if not trade_rows:
             return None
+
+        split_rows = self.conn.execute(
+            """
+            SELECT ticker, split_date, ratio
+            FROM stock_splits
+            WHERE ticker = ?
+            ORDER BY split_date ASC
+            """,
+            (clean_ticker,),
+        ).fetchall()
+
+        # Merge trades and splits chronologically: (event_date, priority, order_key, kind, row)
+        # priority=0 for SPLIT so ex-date splits adjust pre-split shares before same-day trades
+        timeline: list[tuple[str, int, str, str, sqlite3.Row]] = []
+        for srow in split_rows:
+            timeline.append((str(srow["split_date"]), 0, "", "SPLIT", srow))
+        for trow in trade_rows:
+            timeline.append((str(trow["trade_date"]), 1, str(trow["order_id"]), "TRADE", trow))
+        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
 
         existing = self.conn.execute(
             "SELECT asset_type, notion_page_id FROM holdings WHERE ticker = ?",
@@ -401,7 +515,15 @@ class Ledger:
         avg_buy_fx = 0.0
         status = "Active"
 
-        for row in rows:
+        for _event_date, _prio, _order_key, kind, row in timeline:
+            if kind == "SPLIT":
+                ratio = float(row["ratio"])
+                if ratio > 0 and current_shares > FULL_EXIT_EPSILON:
+                    current_shares *= ratio
+                    avg_price_usd /= ratio
+                    # cost_usd, cost_thb, and avg_buy_fx remain unchanged
+                continue
+
             trade_type = str(row["trade_type"]).upper()
             shares = float(row["shares"])
 

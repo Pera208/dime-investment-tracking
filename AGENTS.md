@@ -59,7 +59,7 @@ IGNORED_TICKERS=                    # Optional: comma-separated tickers to skip 
 - **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
 - If a PDF is password-protected (`reader.is_encrypted`), decrypt in-memory first (e.g., via `pikepdf` or `pypdf` into `BytesIO`) using `DIME_PDF_PASSWORD`, then open with `pdfplumber`.
 - Silence `pdfminer` stderr spam with `logging.getLogger("pdfminer").setLevel(logging.ERROR)`.
-- **Monthly Statement Faux-Bold Doubling:** Dime! Monthly Statement PDFs simulate bold text by doubling every character in bold tokens (e.g., `KKKKPPNNDDQQ110000--UUHH--EE`, `SSCCHHGG`, `++55..4455%%`, `77,,338811..3366`). `src/dime_parser.py` collapses any token `t` where `len(t) >= 2`, `len(t) % 2 == 0`, and `t[0::2] == t[1::2]` to `t[::2]` via `_dedupe_faux_bold_line` (applied once per line) before parsing Mutual Fund and Offshore rows, and `src/sync_monthly.py` normalizes tickers with `re.sub(r"\s+", "", name).upper()` when matching against Notion `Dime Investment` tickers and `IGNORED_TICKERS`.
+- **Monthly Statement Faux-Bold Doubling & Latest-Only Parsing:** Dime! Monthly Statement PDFs simulate bold text by doubling every character in bold tokens (e.g., `KKKKPPNNDDQQ110000--UUHH--EE`, `SSCCHHGG`, `++55..4455%%`, `77,,338811..3366`). `src/dime_parser.py` collapses any token `t` where `len(t) >= 2`, `len(t) % 2 == 0`, and `t[0::2] == t[1::2]` to `t[::2]` via `_dedupe_faux_bold_line` (applied once per line) before parsing Mutual Fund and Offshore rows, skips subtotal rows like `รวม Common Stock` to continue through Page 6 `กองทุน ETF` / `ETF`, and `src/sync_monthly.py` normalizes tickers with `re.sub(r"\s+", "", name).upper()` while defaulting to only the most recent Monthly Statement email (`--all` scans older ones) and logging the matched subject + PDF filename at `INFO`.
 
 ### Confirmation Note (`Order History`) Layout
 Each trade row spans 2 lines in `pdfplumber` output:
@@ -113,6 +113,13 @@ CREATE TABLE IF NOT EXISTS holdings (
   avg_buy_fx REAL NOT NULL DEFAULT 0,
   notion_page_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS stock_splits (
+  ticker TEXT NOT NULL,
+  split_date TEXT NOT NULL,             -- YYYY-MM-DD
+  ratio REAL NOT NULL,                  -- e.g., 8.0 for 8:1 split
+  PRIMARY KEY (ticker, split_date)
+);
 ```
 
 ---
@@ -139,6 +146,10 @@ CREATE TABLE IF NOT EXISTS holdings (
      - `cost_thb -= shares * avg_price_usd * avg_buy_fx`
      - `current_shares -= shares`
      - (`avg_price_usd` and `avg_buy_fx` remain unchanged on partial sells.)
+   - On `SPLIT` (merged chronologically with trades by `date ASC`; split precedes same-day trades):
+     - `current_shares *= ratio`
+     - `avg_price_usd /= ratio`
+     - (`cost_usd`, `cost_thb`, and `avg_buy_fx` remain unchanged.)
    - **Full Exit Guard:** If `current_shares <= 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'` (and emit a warning log if `current_shares < -1e-6`). Never delete closed rows (preserves `Trade Logs` relations).
 3. **FX Gain/Loss Decomposition (Live Sync):**
    - `Value ($) = current_shares * live_price_usd`
@@ -211,7 +222,7 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
 - **NY Market-Hours Guard:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed or `--force` is set.
 - **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`. `Asset Type == "Gold"` rows map to `GC=F` in the single `yf.download` batch.
-- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
+- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `sync_splits.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
 
 ---
 
@@ -284,5 +295,11 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - **Whitespace-Normalized Ticker Matching (`src/sync_monthly.py`):** Added `normalize_ticker_key()` (`re.sub(r"\s+", "", name).upper()`) for matching Mutual Fund names against both Notion `Dime Investment` tickers (`KKPNDQ100-UH-E` ↔ `KKP NDQ100-UH-E`) and `IGNORED_TICKERS` (`KKPUS500-UH-E` ↔ `KKP US500-UH-E`).
 - **Verification:** Added `test_faux_bold_real_monthly_statement_lines_and_whitespace_normalized_matching` in `tests/test_monthly_sync.py` using the real doubled-character Mutual Fund and Offshore lines (all 38 `pytest` tests passing locally).
 
-
-
+### 2026-11-28 — Stock Split Support, Latest-Only Monthly Sync & Page 6 ETFs
+- **Automatic Stock Split Support (`src/ledger.py`, `src/market_data.py`, `src/sync_splits.py`, `src/sync_trades.py`, `src/sync_prices.py`):**
+  - Added `stock_splits (ticker, split_date, ratio)` table, `record_split()`, `get_splits()`, `get_earliest_trade_date()`, and chronological trade+split replay in `recompute_holding()` (`current_shares *= ratio`, `avg_price_usd /= ratio`, cost unchanged).
+  - Added `fetch_stock_splits()` (`yf.Ticker(yahoo_sym).splits`, filtered `> earliest_trade_date`) and `src/sync_splits.py` (standalone CLI + `--sync-splits` flag on `sync_trades.py` and `sync_prices.py`) to persist new splits and patch `Current Shares` + `Avg Price USD` to Notion with `--dry-run`.
+- **Monthly Statement Latest-Only + Page 6 ETFs (`src/gmail_client.py`, `src/sync_monthly.py`, `src/dime_parser.py`):**
+  - `sync_monthly.py` now inspects only the most recent Monthly Statement email by default (`latest_only=True`; `--all` scans older ones), never falling back to historical statements once the latest is processed, and logs the matched subject and PDF filename(s) at `INFO`.
+  - `dime_parser.py` skips `รวม Common Stock` subtotals instead of terminating so Page 6 `กองทุน ETF` / `ETF` rows (`AVDV`, `AVUV`, `JAAA`, `SCHG`, `SGOV`, `VOO`) are all parsed and reconciled.
+- **Verification:** Added unit tests for SNDK 8:1 split math (`0.0406154 * 8 = 0.3249232`), `sync_splits` Notion patching & `--dry-run`, latest-only vs `--all` Monthly Statement selection + INFO logging, and Page 6 ETF parsing (all 43 `pytest` tests passing locally).

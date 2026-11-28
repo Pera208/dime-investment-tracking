@@ -84,7 +84,12 @@ _LINE2_RE = re.compile(
 # Monthly Statement patterns
 _MF_SECTION_HEADER_RE = re.compile(r"(?:mutual\s+fund|กองทุนรวม)", re.IGNORECASE)
 _MF_SECTION_STOP_RE = re.compile(
-    r"^(?:total\b|subtotal\b|grand\s+total\b|รวม|offshore\b|us\s+stock|หลักทรัพย์ต่างประเทศ|gold\b)",
+    r"^(?:total\b|subtotal\b|grand\s+total\b|รวม)",
+    re.IGNORECASE,
+)
+_MF_OTHER_SECTION_RE = re.compile(
+    r"^(?:offshore\b|us\s+stock|หลักทรัพย์ต่างประเทศ|gold\b|ทองคำ|thai\b|หุ้นไทย|"
+    r"common\s+stock\b|กองทุน\s*etf|transaction\s+history\b|order\s+history\b|รายการซื้อขาย)",
     re.IGNORECASE,
 )
 _MF_IGNORED_PREFIXES = (
@@ -126,11 +131,15 @@ _MF_ROW_ALT_RE = re.compile(
 )
 
 _OFFSHORE_SECTION_HEADER_RE = re.compile(
-    r"(?:offshore\s+(?:securities|stock|equity|portfolio)|us\s+stock|หลักทรัพย์ต่างประเทศ)",
+    r"(?:offshore\s+(?:securities|stock|equity|portfolio)|us\s+stock|หลักทรัพย์ต่างประเทศ|กองทุน\s*etf)",
     re.IGNORECASE,
 )
 _OFFSHORE_SECTION_STOP_RE = re.compile(
-    r"^(?:transaction\s+history\b|order\s+history\b|รายการซื้อขาย|cash\s+movement\b|dividend\s+history\b|total\b|subtotal\b|grand\s+total\b|รวม)",
+    r"^(?:transaction\s+history\b|order\s+history\b|รายการซื้อขาย|ประวัติการซื้อขาย|cash\s+movement\b|dividend\s+history\b|เงินปันผล)",
+    re.IGNORECASE,
+)
+_OFFSHORE_SUBTOTAL_SKIP_RE = re.compile(
+    r"^(?:total\b|subtotal\b|grand\s+total\b|รวม)",
     re.IGNORECASE,
 )
 _OFFSHORE_ROW_RE = re.compile(
@@ -461,9 +470,15 @@ def _dedupe_faux_bold_text(text: str) -> str:
     return "\n".join(_dedupe_faux_bold_line(line) for line in text.splitlines())
 
 
-def _parse_mutual_funds_from_text(text: str) -> list[MutualFundHolding]:
+def _parse_mutual_funds_from_text(
+    text: str,
+    *,
+    require_header: bool = False,
+) -> list[MutualFundHolding]:
     lines = [line.strip() for line in text.splitlines()]
     has_header = any(_MF_SECTION_HEADER_RE.search(line) for line in lines)
+    if require_header and not has_header:
+        return []
     in_section = not has_header
 
     results: list[MutualFundHolding] = []
@@ -477,6 +492,9 @@ def _parse_mutual_funds_from_text(text: str) -> list[MutualFundHolding]:
             if _MF_SECTION_HEADER_RE.search(line):
                 in_section = True
             continue
+
+        if _MF_OTHER_SECTION_RE.match(line):
+            break
 
         if _MF_SECTION_STOP_RE.match(line):
             if results:
@@ -537,6 +555,11 @@ def _parse_offshore_holdings_from_text(
                 break
             continue
 
+        # Skip Common Stock / ETF subtotals (e.g., "รวม Common Stock ...") without stopping,
+        # so parsing continues into the Page 6 กองทุน ETF / ETF section.
+        if _OFFSHORE_SUBTOTAL_SKIP_RE.match(line):
+            continue
+
         # Skip lines that look like 2-line Confirmation Note order rows (DD/MM/YYYY)
         if re.search(r"\b\d{2}/\d{2}/\d{4}\b", line):
             continue
@@ -564,13 +587,22 @@ def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatemen
     fx_match = _STATEMENT_FX_RE.search(full_text)
     statement_usd_thb = float(fx_match.group(1)) if fx_match else None
 
-    # Mutual Funds: prefer Page 2 (index 1) when multi-page, with fallback across all pages
+    # Mutual Funds: prefer Page 2 (index 1) when multi-page, with header-gated fallback
     if len(cleaned_pages) >= 2:
-        mutual_funds = _parse_mutual_funds_from_text(cleaned_pages[1])
+        page2 = cleaned_pages[1]
+        page2_is_offshore_only = (
+            bool(_OFFSHORE_SECTION_HEADER_RE.search(page2))
+            and not bool(_MF_SECTION_HEADER_RE.search(page2))
+        )
+        mutual_funds = (
+            []
+            if page2_is_offshore_only
+            else _parse_mutual_funds_from_text(page2, require_header=False)
+        )
         if not mutual_funds:
-            mutual_funds = _parse_mutual_funds_from_text(full_text)
+            mutual_funds = _parse_mutual_funds_from_text(full_text, require_header=True)
     else:
-        mutual_funds = _parse_mutual_funds_from_text(full_text)
+        mutual_funds = _parse_mutual_funds_from_text(full_text, require_header=False)
 
     mf_names = frozenset(mf.fund_name.upper() for mf in mutual_funds)
 

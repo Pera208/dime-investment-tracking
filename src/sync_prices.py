@@ -1,0 +1,414 @@
+"""Sync live US prices, zero-drift valuations, FX P/L, and KPI cards to Notion.
+
+Strict Asset Type Guard (AGENTS.md Section 6):
+- ONLY updates rows in Dime Investment where ``Status == "Active"`` AND
+  ``Asset Type`` is in ``{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}``.
+- Never touches ``Mutual Fund``, ``DR``, ``Gold``, ``Crypto``, ``Cash``, or ``Closed`` rows.
+- Never writes the read-only formula property ``P/L ($)``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Sequence
+
+from src.config import Config, load_config
+from src.ledger import HoldingRecord, Ledger
+from src.market_data import MarketSnapshot, fetch_market_data
+from src.notion_sync import (
+    US_SYNCABLE_ASSET_TYPES,
+    NotionHoldingPage,
+    NotionSyncClient,
+    build_holding_price_properties,
+    build_kpi_card_properties,
+    diff_notion_properties,
+)
+
+logger = logging.getLogger(__name__)
+
+ICT_TZ = timezone(timedelta(hours=7))
+
+
+@dataclass(frozen=True)
+class PricedPosition:
+    """Computed zero-drift valuation and Stock/FX P/L breakdown for one holding."""
+
+    ticker: str
+    asset_type: str
+    shares: float
+    live_price_usd: float
+    prev_close_usd: float | None
+    daily_pct: float
+    cost_usd: float
+    cost_thb: float | None
+    avg_buy_fx: float | None
+    value_usd: float
+    value_thb: float
+    pl_usd: float
+    pl_pct: float
+    today_change_usd: float
+    stock_pl_thb: float
+    fx_pl_thb: float | None
+    total_pl_thb: float | None
+    action: str  # "UPDATED" | "WOULD_UPDATE" | "UNCHANGED"
+
+
+@dataclass
+class PriceSyncResult:
+    """Summary of a live price & KPI card sync run."""
+
+    dry_run: bool
+    usd_thb: float
+    synced_at_ict: str
+    positions: list[PricedPosition] = field(default_factory=list)
+    updated_count: int = 0
+    unchanged_count: int = 0
+    skipped_ineligible_tickers: list[str] = field(default_factory=list)
+    missing_quote_tickers: list[str] = field(default_factory=list)
+    kpi_updated_count: int = 0
+    kpi_unchanged_count: int = 0
+    total_value_usd: float = 0.0
+    total_value_thb: float = 0.0
+    total_cost_usd: float = 0.0
+    total_pl_usd: float = 0.0
+    total_pl_pct: float = 0.0
+    today_change_usd: float = 0.0
+    today_change_pct: float = 0.0
+
+
+def is_eligible_for_price_sync(page: NotionHoldingPage) -> bool:
+    """Return True iff the Notion holding passes the strict US Asset Type & Status guard."""
+    return (
+        bool(page.ticker)
+        and page.status == "Active"
+        and page.asset_type in US_SYNCABLE_ASSET_TYPES
+    )
+
+
+def _format_signed_usd(amount: float) -> str:
+    sign = "+" if amount >= 0 else "-"
+    return f"{sign}${abs(amount):,.2f}"
+
+
+def _format_signed_pct(decimal_pct: float) -> str:
+    sign = "+" if decimal_pct >= 0 else "-"
+    return f"{sign}{abs(decimal_pct) * 100:.2f}%"
+
+
+def build_kpi_card_specs(
+    *,
+    total_value_usd: float,
+    total_value_thb: float,
+    total_cost_usd: float,
+    total_pl_usd: float,
+    total_pl_pct: float,
+    usd_thb: float,
+    active_count: int,
+    today_change_usd: float,
+    today_change_pct: float,
+    now_ict: datetime,
+) -> dict[int, tuple[str, str, str]]:
+    """Return the 4 KPI Card (Metric, Value, Detail) definitions keyed by Order (1..4)."""
+    return {
+        1: (
+            "Total Value (USD)",
+            f"${total_value_usd:,.2f}",
+            f"Cost ${total_cost_usd:,.2f}",
+        ),
+        2: (
+            "Total Value (THB)",
+            f"฿{total_value_thb:,.0f}",
+            f"FX {usd_thb:.2f} THB/USD",
+        ),
+        3: (
+            "Unrealized P/L",
+            f"{_format_signed_usd(total_pl_usd)} ({_format_signed_pct(total_pl_pct)})",
+            f"{active_count} active holdings",
+        ),
+        4: (
+            "Sync Status",
+            f"Live · {now_ict.strftime('%H:%M')} ICT",
+            f"Today {_format_signed_usd(today_change_usd)} ({_format_signed_pct(today_change_pct)})",
+        ),
+    }
+
+
+def _load_local_holdings_map(
+    db_path: Path,
+    *,
+    include_fees_in_cost: bool,
+) -> dict[str, HoldingRecord]:
+    """Read local SQLite holdings read-only (if present) for Stock/FX P/L enrichment."""
+    if not db_path.exists():
+        return {}
+    with Ledger.open_dry_run_copy(db_path, include_fees_in_cost=include_fees_in_cost) as ledger:
+        return {h.ticker: h for h in ledger.get_all_holdings()}
+
+
+def run_sync_prices(
+    config: Config,
+    *,
+    dry_run: bool = False,
+    db_path: str | Path | None = None,
+    notion_client: NotionSyncClient | None = None,
+    market_fetcher: Callable[[Iterable[str]], MarketSnapshot] | None = None,
+    now_ict: datetime | None = None,
+) -> PriceSyncResult:
+    """Fetch live US prices & USD/THB and update eligible Notion holdings + KPI cards."""
+    if not config.notion_holdings_db_id:
+        raise ValueError("Missing NOTION_HOLDINGS_DB_ID in environment / .env.")
+
+    sync_time = (now_ict or datetime.now(ICT_TZ)).astimezone(ICT_TZ)
+    sync_iso = sync_time.isoformat(timespec="seconds")
+
+    target_db = Path(db_path) if db_path is not None else config.db_path
+    local_holdings = _load_local_holdings_map(
+        target_db,
+        include_fees_in_cost=config.include_fees_in_cost,
+    )
+
+    notion_ctx = (
+        nullcontext(notion_client)
+        if notion_client is not None
+        else NotionSyncClient(config.notion_token)
+    )
+    fetch_fn = market_fetcher or fetch_market_data
+
+    with notion_ctx as notion:
+        all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
+
+        eligible_pages: list[NotionHoldingPage] = []
+        skipped_ineligible: list[str] = []
+        for page in all_pages:
+            if is_eligible_for_price_sync(page):
+                eligible_pages.append(page)
+            else:
+                skipped_ineligible.append(page.ticker or page.page_id)
+
+        snapshot = fetch_fn([p.ticker for p in eligible_pages])
+        result = PriceSyncResult(
+            dry_run=dry_run,
+            usd_thb=snapshot.usd_thb,
+            synced_at_ict=sync_iso,
+            skipped_ineligible_tickers=skipped_ineligible,
+            missing_quote_tickers=list(snapshot.missing_tickers),
+        )
+
+        prev_portfolio_value_usd = 0.0
+
+        for page in eligible_pages:
+            quote = snapshot.quotes.get(page.ticker)
+            if quote is None:
+                logger.warning("No Yahoo Finance quote returned for %s; skipping.", page.ticker)
+                continue
+
+            local_h = local_holdings.get(page.ticker)
+            shares = page.current_shares
+            cost_usd = page.cost_usd
+
+            # Zero-drift anchor: always recompute from scratch
+            value_usd = shares * quote.price_usd
+            value_thb = value_usd * snapshot.usd_thb
+            pl_usd = value_usd - cost_usd
+            pl_pct = (pl_usd / cost_usd) if cost_usd > 0 else 0.0
+            daily_pct = quote.daily_change_pct
+
+            if quote.prev_close_usd is not None and quote.prev_close_usd > 0:
+                today_change_usd = shares * (quote.price_usd - quote.prev_close_usd)
+                prev_portfolio_value_usd += shares * quote.prev_close_usd
+            else:
+                today_change_usd = 0.0
+                prev_portfolio_value_usd += value_usd
+
+            stock_pl_thb = (value_usd - cost_usd) * snapshot.usd_thb
+            if local_h is not None and local_h.avg_buy_fx > 0:
+                fx_pl_thb = cost_usd * (snapshot.usd_thb - local_h.avg_buy_fx)
+                total_pl_thb = stock_pl_thb + fx_pl_thb
+                cost_thb = local_h.cost_thb
+                avg_buy_fx = local_h.avg_buy_fx
+            else:
+                fx_pl_thb = None
+                total_pl_thb = None
+                cost_thb = None
+                avg_buy_fx = None
+
+            desired_props = build_holding_price_properties(
+                current_price_usd=quote.price_usd,
+                value_usd=value_usd,
+                value_thb=value_thb,
+                pl_pct=pl_pct,
+                daily_pct=daily_pct,
+                last_synced_iso=sync_iso,
+            )
+            patch_props = diff_notion_properties(
+                page.properties,
+                desired_props,
+                volatile_keys=frozenset({"Last Synced"}),
+            )
+
+            if patch_props:
+                result.updated_count += 1
+                if dry_run:
+                    action = "WOULD_UPDATE"
+                else:
+                    notion.update_page(page.page_id, patch_props)
+                    action = "UPDATED"
+            else:
+                result.unchanged_count += 1
+                action = "UNCHANGED"
+
+            result.total_value_usd += value_usd
+            result.total_value_thb += value_thb
+            result.total_cost_usd += cost_usd
+            result.today_change_usd += today_change_usd
+
+            result.positions.append(
+                PricedPosition(
+                    ticker=page.ticker,
+                    asset_type=page.asset_type or "",
+                    shares=shares,
+                    live_price_usd=quote.price_usd,
+                    prev_close_usd=quote.prev_close_usd,
+                    daily_pct=daily_pct,
+                    cost_usd=cost_usd,
+                    cost_thb=cost_thb,
+                    avg_buy_fx=avg_buy_fx,
+                    value_usd=value_usd,
+                    value_thb=value_thb,
+                    pl_usd=pl_usd,
+                    pl_pct=pl_pct,
+                    today_change_usd=today_change_usd,
+                    stock_pl_thb=stock_pl_thb,
+                    fx_pl_thb=fx_pl_thb,
+                    total_pl_thb=total_pl_thb,
+                    action=action,
+                )
+            )
+
+        result.total_pl_usd = result.total_value_usd - result.total_cost_usd
+        result.total_pl_pct = (
+            (result.total_pl_usd / result.total_cost_usd) if result.total_cost_usd > 0 else 0.0
+        )
+        result.today_change_pct = (
+            (result.today_change_usd / prev_portfolio_value_usd)
+            if prev_portfolio_value_usd > 0
+            else 0.0
+        )
+
+        # Update the 4 KPI Cards (Order 1..4) if NOTION_KPI_DB_ID is configured
+        if config.notion_kpi_db_id:
+            kpi_pages = notion.fetch_kpi_cards(config.notion_kpi_db_id)
+            kpi_specs = build_kpi_card_specs(
+                total_value_usd=result.total_value_usd,
+                total_value_thb=result.total_value_thb,
+                total_cost_usd=result.total_cost_usd,
+                total_pl_usd=result.total_pl_usd,
+                total_pl_pct=result.total_pl_pct,
+                usd_thb=result.usd_thb,
+                active_count=len(result.positions),
+                today_change_usd=result.today_change_usd,
+                today_change_pct=result.today_change_pct,
+                now_ict=sync_time,
+            )
+
+            for order in (1, 2, 3, 4):
+                card = kpi_pages.get(order)
+                if card is None:
+                    logger.warning("KPI Card row with Order=%d not found in Notion.", order)
+                    continue
+                metric, val_str, detail_str = kpi_specs[order]
+                desired_kpi = build_kpi_card_properties(
+                    card.properties,
+                    metric=metric,
+                    value=val_str,
+                    detail=detail_str,
+                )
+                kpi_patch = diff_notion_properties(card.properties, desired_kpi)
+                if kpi_patch:
+                    result.kpi_updated_count += 1
+                    if not dry_run:
+                        notion.update_page(card.page_id, kpi_patch)
+                else:
+                    result.kpi_unchanged_count += 1
+
+    return result
+
+
+def format_price_sync_summary(result: PriceSyncResult) -> str:
+    mode = "DRY-RUN (no Notion writes)" if result.dry_run else "LIVE (patched to Notion)"
+    lines = [
+        f"=== Dime! Live Price Sync [{mode}] ===",
+        f"Synced at: {result.synced_at_ict} | USD/THB: {result.usd_thb:.4f}",
+        (
+            f"Holdings updated: {result.updated_count} | "
+            f"Unchanged (diff-skipped): {result.unchanged_count} | "
+            f"Skipped (non-US/Closed): {len(result.skipped_ineligible_tickers)} | "
+            f"Missing quotes: {len(result.missing_quote_tickers)}"
+        ),
+        (
+            f"KPI Cards updated: {result.kpi_updated_count} | "
+            f"Unchanged: {result.kpi_unchanged_count}"
+        ),
+        (
+            f"Portfolio: ${result.total_value_usd:,.2f} (฿{result.total_value_thb:,.0f}) | "
+            f"Cost ${result.total_cost_usd:,.2f} | "
+            f"P/L {_format_signed_usd(result.total_pl_usd)} "
+            f"({_format_signed_pct(result.total_pl_pct)}) | "
+            f"Today {_format_signed_usd(result.today_change_usd)} "
+            f"({_format_signed_pct(result.today_change_pct)})"
+        ),
+    ]
+
+    if result.positions:
+        lines.append("")
+        lines.append("Positions:")
+        for p in result.positions:
+            fx_note = (
+                f" | Stock P/L ฿{p.stock_pl_thb:+,.0f} | FX P/L ฿{p.fx_pl_thb:+,.0f}"
+                if p.fx_pl_thb is not None
+                else ""
+            )
+            lines.append(
+                f"  [{p.action:<12}] {p.ticker:<7} | {p.shares:>10.4f} sh @ ${p.live_price_usd:>8.2f} "
+                f"| Val ${p.value_usd:>9,.2f} (฿{p.value_thb:>10,.0f}) "
+                f"| P/L {p.pl_pct * 100:+6.2f}% | Day {p.daily_pct * 100:+6.2f}%{fx_note}"
+            )
+
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Sync live US stock/ETF prices and KPI cards to Notion."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute prices and KPI updates without writing to Notion.",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Optional SQLite DB path for Stock/FX P/L decomposition.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    args = build_arg_parser().parse_args(argv)
+    config = load_config()
+    result = run_sync_prices(config, dry_run=args.dry_run, db_path=args.db)
+    print(format_price_sync_summary(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

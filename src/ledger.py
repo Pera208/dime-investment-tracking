@@ -581,3 +581,47 @@ class Ledger:
             )
             for row in rows
         ]
+
+    def set_holding_notion_page_id(self, ticker: str, page_id: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE holdings SET notion_page_id = ? WHERE ticker = ?",
+                (page_id, ticker.strip().upper()),
+            )
+
+    def set_trade_notion_page_id(self, order_id: str, ticker: str, page_id: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE trades SET notion_page_id = ? WHERE order_id = ? AND ticker = ?",
+                (page_id, order_id.strip(), ticker.strip().upper()),
+            )
+
+    def get_unsynced_trades(self) -> list[TradeRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM trades
+            WHERE notion_page_id IS NULL OR notion_page_id = ''
+            ORDER BY trade_date ASC, order_id ASC, ticker ASC
+            """
+        ).fetchall()
+        return [
+            TradeRecord(
+                order_id=row["order_id"],
+                ticker=row["ticker"],
+                trade_date=row["trade_date"],
+                trade_type=row["trade_type"],
+                shares=float(row["shares"]),
+                price_usd=float(row["price_usd"]),
+                gross_usd=float(row["gross_usd"]),
+                fee_usd=float(row["fee_usd"]),
+                total_usd=float(row["total_usd"]),
+                gross_thb=float(row["gross_thb"]),
+                total_thb=float(row["total_thb"]),
+                fee_thb=float(row["fee_thb"]),
+                fx_rate_at_buy=float(row["fx_rate_at_buy"]),
+                withholding_tax_usd=float(row["withholding_tax_usd"]),
+                notion_page_id=row["notion_page_id"],
+            )
+            for row in rows
+        ]
+

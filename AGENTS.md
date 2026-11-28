@@ -51,6 +51,8 @@ INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gro
 - **Sender:** `no-reply@dime.co.th`
 - **Trade Confirmations Subject:** Contains `Confirmation Note` or `ใบยืนยันการซื้อขาย`
 - **Monthly Statements Subject:** Contains `Monthly Statement` or `สรุปข้อมูลการลงทุน`
+- **Header-First IMAP Fetch:** Fetch headers first via `BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]`, filter by Confirmation Note subject and already-processed `Message-ID`s, and only download full `(RFC822)` bodies for unprocessed Confirmation Notes.
+- **Empty Confirmation Guard:** If a matched Confirmation Note has `0` PDF attachments or parses `0` trades, log a warning and do NOT mark it in `processed_emails`.
 
 ### Critical PDF Extraction Rule
 - **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
@@ -240,4 +242,16 @@ Update the 4 existing rows matched by `Order` (`1..4`):
   - `sync_trades.py` supports `--dry-run`, `--limit N`, `--since YYYY-MM-DD`, `--db`, and `--mailbox`; failed PDF parses are logged and NOT marked in `processed_emails` so they can be retried.
   - `backfill.py` wraps full historical sync and prints a cross-check holdings table (`ticker`, `current_shares`, `avg_price_usd`, `cost_usd`, `cost_thb`, `avg_buy_fx`, `status`) for verification against `Dimemonth.pdf`.
 - **Verification:** All 19 `pytest` tests pass locally (mocked IMAP, no live Gmail/Notion calls). Next up: Milestone 3 (`market_data.py`, `notion_sync.py`, `sync_prices.py`, `sync_history.py`).
+
+### 2026-11-28 — IMAP Hardening & Milestone 3 (Market Data + Notion Sync)
+- **IMAP Hardening:**
+  - Updated `src/gmail_client.py` to fetch headers first (`BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]`), filter by Confirmation Note subject + `skip_message_ids` callback, and only download `(RFC822)` for unprocessed Confirmation Notes.
+  - Updated `src/sync_trades.py` so Confirmation Notes with `0` PDF attachments or `0` parsed trades log a warning and are NOT marked in `processed_emails`.
+- **Milestone 3 Implemented:** `src/market_data.py`, `src/notion_sync.py`, `src/sync_prices.py`, `src/sync_history.py`, `--sync-notion` support in `src/sync_trades.py` and `src/backfill.py`, SQLite `notion_page_id` helpers in `src/ledger.py`, and `tests/test_market_and_notion.py`.
+- **Key Design Decisions:**
+  - `market_data.py` batch-downloads US equities/ETFs + `USDTHB=X` via `yfinance`, normalizes `.` → `-` (`BRK.B` → `BRK-B`) while keeping original Notion ticker keys, and computes `Daily %` from latest vs previous close.
+  - `notion_sync.py` enforces a `0.35s` throttle between Notion write requests (`POST`/`PATCH`), exponential backoff on HTTP `429` (respecting `Retry-After`), never writes read-only formula `P/L ($)`, and diffs rounded values (`volatile_keys={"Last Synced"}` for price updates) to skip unchanged rows.
+  - `sync_prices.py` strictly guards updates to `Status == "Active"` AND `Asset Type in {"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`, computes zero-drift `Value ($)`, `Value (฿)`, `P/L %`, `Daily %`, `Last Synced`, plus Stock/FX P/L decomposition, and updates the 4 rows in `Dime KPI Cards` (`Order 1..4`).
+  - `sync_history.py` upserts one daily snapshot row (`Snapshot = YYYY-MM-DD`) into `Dime Portfolio History` with `--dry-run` and diff-skip.
+- **Verification:** All 27 `pytest` tests pass locally (mocked `yfinance`, `httpx`, and `imaplib` — covering `BRK.B` → `BRK-B`, non-US Asset Type guard, HTTP 429 retry, diff-skip, `--dry-run` zero writes, header-first IMAP skipping, and 0-PDF/0-trade guard; zero live Gmail/Notion calls).
 

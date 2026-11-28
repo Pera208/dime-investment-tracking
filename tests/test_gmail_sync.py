@@ -66,13 +66,14 @@ def _build_raw_email(
 
 
 class FakeIMAP4SSL:
-    """Minimal in-memory mock of imaplib.IMAP4_SSL."""
+    """Minimal in-memory mock of imaplib.IMAP4_SSL supporting header peek and RFC822."""
 
     def __init__(self, messages: list[bytes]) -> None:
         self._messages = {str(idx + 1).encode("ascii"): raw for idx, raw in enumerate(messages)}
         self.logged_in_as: tuple[str, str] | None = None
         self.selected_mailbox: tuple[str, bool] | None = None
         self.search_calls: list[tuple[Any, ...]] = []
+        self.fetch_calls: list[tuple[bytes, str]] = []
         self.logged_out: bool = False
 
     def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
@@ -89,7 +90,14 @@ class FakeIMAP4SSL:
         return ("OK", [ids])
 
     def fetch(self, msg_num: bytes, message_parts: str) -> tuple[str, list[Any]]:
+        self.fetch_calls.append((msg_num, message_parts))
         raw = self._messages[msg_num]
+        if "HEADER.FIELDS" in message_parts:
+            # Return headers only (everything before the blank body separator)
+            header_block = raw.split(b"\r\n\r\n", 1)[0]
+            if header_block == raw:
+                header_block = raw.split(b"\n\n", 1)[0]
+            return ("OK", [(b"%s (BODY[HEADER.FIELDS] {%d})" % (msg_num, len(header_block)), header_block), b")"])
         return ("OK", [(b"%s (RFC822 {%d})" % (msg_num, len(raw)), raw), b")"])
 
     def logout(self) -> tuple[str, list[bytes]]:
@@ -248,7 +256,7 @@ def test_sync_trades_live_skips_duplicate_message_ids_and_respects_limit(
     assert r2.emails_processed == 2
     assert len(r2.new_trades) == 3
 
-    # Third run skips all 3 emails -> 0 new trades
+    # Third run skips all 3 emails at header phase -> ZERO RFC822 downloads!
     fake_imap_3 = FakeIMAP4SSL(_sample_emails())
     client_3 = GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_3)
     with client_3:
@@ -257,6 +265,8 @@ def test_sync_trades_live_skips_duplicate_message_ids_and_respects_limit(
     assert r3.emails_skipped == 3
     assert r3.emails_processed == 0
     assert r3.new_trades == []
+    assert all(parts != "(RFC822)" for _, parts in fake_imap_3.fetch_calls)
+    assert len(fake_imap_3.fetch_calls) == 4  # Header-only peeks for all 4 emails
 
     # Verify final SQLite holdings include BUY + partial SELL + REW for SCHG, and BUY for VOO
     with Ledger(db_file) as ledger:
@@ -304,3 +314,70 @@ def test_backfill_cli_dry_run_prints_holdings_table_with_zero_writes(
     assert "SCHG" in captured
     assert "VOO" in captured
     assert "Active" in captured
+
+
+def test_header_first_skips_rfc822_for_non_matching_and_processed_emails() -> None:
+    fake_imap = FakeIMAP4SSL(_sample_emails())
+    processed = {"<msg-en-1@dime.co.th>"}
+    skipped_ids: list[str] = []
+
+    with GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap) as client:
+        emails = client.fetch_confirmation_emails(
+            skip_message_ids=processed,
+            on_skipped=lambda mid, _subj: skipped_ids.append(mid),
+        )
+
+    assert skipped_ids == ["<msg-en-1@dime.co.th>"]
+    assert [e.message_id for e in emails] == ["<msg-th-2@dime.co.th>", "<msg-en-3@dime.co.th>"]
+
+    rfc822_nums = [num for num, parts in fake_imap.fetch_calls if parts == "(RFC822)"]
+    # Msg 1 was already processed, Msg 2 was Monthly Statement -> only Msg 3 and 4 fetched RFC822
+    assert rfc822_nums == [b"3", b"4"]
+
+
+def test_zero_pdf_or_zero_trade_confirmation_warns_and_is_not_marked_processed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    raw_emails = [
+        _build_raw_email(
+            message_id="<msg-no-pdf@dime.co.th>",
+            subject="Confirmation Note - No Attachment",
+            attachments=[],
+        ),
+        _build_raw_email(
+            message_id="<msg-empty-pdf@dime.co.th>",
+            subject="Confirmation Note - Empty Order History",
+            attachments=[("empty.pdf", b"PDF_EMPTY", "application/pdf")],
+        ),
+    ]
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_text",
+        lambda pdf_source, password=None: "Order History\nTotal Buy USD 0.00\n",
+    )
+
+    db_file = tmp_path / "portfolio.db"
+    cfg = Config(
+        db_path=db_file,
+        gmail_address="user@gmail.com",
+        gmail_app_password="app-pass",
+        include_fees_in_cost=True,
+    )
+
+    fake_imap = FakeIMAP4SSL(raw_emails)
+    client = GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap)
+    with caplog.at_level(logging.WARNING, logger="src.sync_trades"), client:
+        res = sync_trades.run_sync_trades(cfg, dry_run=False, gmail_client=client)
+
+    assert res.emails_processed == 2
+    assert res.new_trades == []
+    assert any("0 PDF attachments" in rec.message for rec in caplog.records)
+    assert any("parsed 0 trades" in rec.message for rec in caplog.records)
+
+    with Ledger(db_file) as ledger:
+        assert ledger.is_email_processed("<msg-no-pdf@dime.co.th>") is False
+        assert ledger.is_email_processed("<msg-empty-pdf@dime.co.th>") is False
+

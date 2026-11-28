@@ -1,0 +1,203 @@
+"""Append/upsert one daily EOD portfolio snapshot into Notion Dime Portfolio History."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Sequence
+
+from src.config import Config, load_config
+from src.market_data import MarketSnapshot, fetch_market_data
+from src.notion_sync import (
+    NotionSyncClient,
+    build_history_snapshot_properties,
+    diff_notion_properties,
+)
+from src.sync_prices import ICT_TZ, is_eligible_for_price_sync
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HistorySyncResult:
+    """Summary of a daily Portfolio History snapshot upsert."""
+
+    dry_run: bool
+    snapshot_date: str
+    value_usd: float
+    value_thb: float
+    cost_usd: float
+    pl_usd: float
+    pl_pct: float
+    usd_thb: float
+    active_holdings: int
+    action: str  # "CREATED" | "UPDATED" | "UNCHANGED" | "WOULD_CREATE" | "WOULD_UPDATE"
+    page_id: str | None = None
+
+
+def _resolve_snapshot_date(raw_date: str | date | None) -> str:
+    if raw_date is None:
+        return datetime.now(ICT_TZ).date().isoformat()
+    if isinstance(raw_date, date):
+        return raw_date.isoformat()
+    return date.fromisoformat(raw_date).isoformat()
+
+
+def run_sync_history(
+    config: Config,
+    *,
+    dry_run: bool = False,
+    snapshot_date: str | date | None = None,
+    notion_client: NotionSyncClient | None = None,
+    market_fetcher: Callable[[Iterable[str]], MarketSnapshot] | None = None,
+) -> HistorySyncResult:
+    """Compute zero-drift EOD portfolio totals and upsert today's snapshot in Notion."""
+    if not config.notion_holdings_db_id or not config.notion_history_db_id:
+        raise ValueError(
+            "Missing NOTION_HOLDINGS_DB_ID or NOTION_HISTORY_DB_ID in environment / .env."
+        )
+
+    snap_date = _resolve_snapshot_date(snapshot_date)
+    notion_ctx = (
+        nullcontext(notion_client)
+        if notion_client is not None
+        else NotionSyncClient(config.notion_token)
+    )
+    fetch_fn = market_fetcher or fetch_market_data
+
+    with notion_ctx as notion:
+        all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
+        eligible_pages = [p for p in all_pages if is_eligible_for_price_sync(p)]
+        snapshot = fetch_fn([p.ticker for p in eligible_pages])
+
+        total_value_usd = 0.0
+        total_cost_usd = 0.0
+        active_counted = 0
+
+        for page in eligible_pages:
+            quote = snapshot.quotes.get(page.ticker)
+            if quote is None:
+                logger.warning(
+                    "No Yahoo Finance quote returned for %s during history sync; using existing Value ($).",
+                    page.ticker,
+                )
+                value_usd = page.value_usd
+            else:
+                value_usd = page.current_shares * quote.price_usd
+
+            total_value_usd += value_usd
+            total_cost_usd += page.cost_usd
+            active_counted += 1
+
+        total_value_thb = total_value_usd * snapshot.usd_thb
+        pl_usd = total_value_usd - total_cost_usd
+        pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
+
+        desired_props = build_history_snapshot_properties(
+            snapshot_date=snap_date,
+            value_usd=total_value_usd,
+            value_thb=total_value_thb,
+            cost_usd=total_cost_usd,
+            pl_usd=pl_usd,
+            pl_pct=pl_pct,
+            usd_thb=snapshot.usd_thb,
+        )
+
+        existing_page = notion.find_history_snapshot_page(
+            config.notion_history_db_id,
+            snap_date,
+        )
+
+        if existing_page is None:
+            if dry_run:
+                action = "WOULD_CREATE"
+                page_id = None
+            else:
+                created = notion.create_page(config.notion_history_db_id, desired_props)
+                action = "CREATED"
+                page_id = str(created["id"])
+        else:
+            page_id = str(existing_page["id"])
+            patch_props = diff_notion_properties(
+                existing_page.get("properties") or {},
+                desired_props,
+            )
+            if not patch_props:
+                action = "UNCHANGED"
+            elif dry_run:
+                action = "WOULD_UPDATE"
+            else:
+                notion.update_page(page_id, patch_props)
+                action = "UPDATED"
+
+    return HistorySyncResult(
+        dry_run=dry_run,
+        snapshot_date=snap_date,
+        value_usd=total_value_usd,
+        value_thb=total_value_thb,
+        cost_usd=total_cost_usd,
+        pl_usd=pl_usd,
+        pl_pct=pl_pct,
+        usd_thb=snapshot.usd_thb,
+        active_holdings=active_counted,
+        action=action,
+        page_id=page_id,
+    )
+
+
+def format_history_summary(result: HistorySyncResult) -> str:
+    mode = "DRY-RUN (no Notion writes)" if result.dry_run else "LIVE"
+    sign = "+" if result.pl_usd >= 0 else "-"
+    return "\n".join(
+        [
+            f"=== Dime! Portfolio History Snapshot [{mode}] ===",
+            f"Snapshot: {result.snapshot_date} | Action: {result.action} | Holdings: {result.active_holdings}",
+            (
+                f"Value USD: ${result.value_usd:,.2f} | Value THB: ฿{result.value_thb:,.2f} | "
+                f"Cost USD: ${result.cost_usd:,.2f}"
+            ),
+            (
+                f"P/L USD: {sign}${abs(result.pl_usd):,.2f} ({result.pl_pct * 100:+.2f}%) | "
+                f"USD/THB: {result.usd_thb:.4f}"
+            ),
+        ]
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Append/upsert daily EOD portfolio snapshot into Notion Dime Portfolio History."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute daily snapshot without writing to Notion.",
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Override snapshot date (YYYY-MM-DD, defaults to today in ICT).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    args = build_arg_parser().parse_args(argv)
+    config = load_config()
+    result = run_sync_history(
+        config,
+        dry_run=args.dry_run,
+        snapshot_date=args.date,
+    )
+    print(format_history_summary(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

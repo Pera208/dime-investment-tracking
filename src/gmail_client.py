@@ -1,19 +1,26 @@
-"""Gmail IMAP client for fetching KKP Dime! Confirmation Note emails and PDFs."""
+"""Gmail IMAP client for fetching KKP Dime! Confirmation Note emails and PDFs.
+
+Uses a two-phase IMAP fetch to minimize bandwidth:
+1. Fetch headers only via ``BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]``.
+2. Filter by Confirmation Note subject + optional ``skip_message_ids`` check.
+3. Download full ``(RFC822)`` payloads ONLY for unprocessed Confirmation Notes.
+"""
 
 from __future__ import annotations
 
 import email
 import hashlib
 import imaplib
+from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass
 from datetime import date
 from email.header import decode_header
-from typing import Callable, Iterator
 
 GMAIL_IMAP_HOST = "imap.gmail.com"
 GMAIL_IMAP_PORT = 993
 DIME_SENDER = "no-reply@dime.co.th"
 CONFIRMATION_SUBJECT_KEYWORDS = ("confirmation note", "ใบยืนยันการซื้อขาย")
+HEADER_FETCH_QUERY = "(BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)])"
 
 _IMAP_MONTHS = (
     "",
@@ -78,6 +85,26 @@ def is_confirmation_subject(subject: str) -> bool:
     """Return True if decoded subject matches Dime! Confirmation Note filters."""
     lowered = subject.lower()
     return any(keyword in lowered for keyword in CONFIRMATION_SUBJECT_KEYWORDS)
+
+
+def _extract_fetch_bytes(msg_data: list[object] | None) -> bytes | None:
+    if not msg_data:
+        return None
+    for item in msg_data:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            return bytes(item[1])
+    return None
+
+
+def _should_skip_message(
+    message_id: str,
+    skip_message_ids: Callable[[str], bool] | Container[str] | None,
+) -> bool:
+    if skip_message_ids is None or not message_id:
+        return False
+    if callable(skip_message_ids):
+        return bool(skip_message_ids(message_id))
+    return message_id in skip_message_ids
 
 
 def parse_confirmation_email(raw_bytes: bytes) -> ConfirmationEmail | None:
@@ -183,8 +210,14 @@ class GmailClient:
         since: str | date | None = None,
         mailbox: str = "INBOX",
         sender: str = DIME_SENDER,
+        skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
+        on_skipped: Callable[[str, str], None] | None = None,
     ) -> Iterator[ConfirmationEmail]:
-        """Yield matching Dime! Confirmation Note emails in mailbox order."""
+        """Yield unprocessed Dime! Confirmation Note emails in mailbox order.
+
+        Fetches headers first via ``BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]``
+        and only downloads full ``(RFC822)`` bodies for matching, unskipped emails.
+        """
         if self._conn is None:
             self.connect()
         assert self._conn is not None
@@ -205,22 +238,45 @@ class GmailClient:
         msg_nums = raw_ids.split()
 
         for msg_num in msg_nums:
-            fetch_status, msg_data = self._conn.fetch(msg_num, "(RFC822)")
-            if fetch_status != "OK" or not msg_data:
+            # Phase 1: Lightweight header peek
+            hdr_status, hdr_data = self._conn.fetch(msg_num, HEADER_FETCH_QUERY)
+            if hdr_status != "OK":
                 continue
 
-            raw_email: bytes | None = None
-            for item in msg_data:
-                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
-                    raw_email = bytes(item[1])
-                    break
+            raw_headers = _extract_fetch_bytes(hdr_data)
+            if raw_headers is None:
+                continue
 
+            header_msg = email.message_from_bytes(raw_headers)
+            subject = decode_mime_header(header_msg.get("Subject"))
+            if not is_confirmation_subject(subject):
+                continue
+
+            header_message_id = decode_mime_header(header_msg.get("Message-ID"))
+            if header_message_id and _should_skip_message(header_message_id, skip_message_ids):
+                if on_skipped is not None:
+                    on_skipped(header_message_id, subject)
+                continue
+
+            # Phase 2: Full RFC822 download only for unprocessed Confirmation Notes
+            fetch_status, msg_data = self._conn.fetch(msg_num, "(RFC822)")
+            if fetch_status != "OK":
+                continue
+
+            raw_email = _extract_fetch_bytes(msg_data)
             if raw_email is None:
                 continue
 
             parsed = parse_confirmation_email(raw_email)
-            if parsed is not None:
-                yield parsed
+            if parsed is None:
+                continue
+
+            if not header_message_id and _should_skip_message(parsed.message_id, skip_message_ids):
+                if on_skipped is not None:
+                    on_skipped(parsed.message_id, parsed.subject)
+                continue
+
+            yield parsed
 
     def fetch_confirmation_emails(
         self,
@@ -229,8 +285,10 @@ class GmailClient:
         limit: int | None = None,
         mailbox: str = "INBOX",
         sender: str = DIME_SENDER,
+        skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
+        on_skipped: Callable[[str, str], None] | None = None,
     ) -> list[ConfirmationEmail]:
-        """Return up to ``limit`` matching Confirmation Note emails."""
+        """Return up to ``limit`` matching unprocessed Confirmation Note emails."""
         if limit is not None and limit < 1:
             raise ValueError("--limit must be a positive integer.")
 
@@ -239,6 +297,8 @@ class GmailClient:
             since=since,
             mailbox=mailbox,
             sender=sender,
+            skip_message_ids=skip_message_ids,
+            on_skipped=on_skipped,
         ):
             results.append(confirmation)
             if limit is not None and len(results) >= limit:

@@ -1,7 +1,4 @@
-"""Sync Dime! Confirmation Note PDFs from Gmail IMAP into the local SQLite ledger.
-
-Milestone 2 scope: Gmail IMAP -> SQLite only (no live Notion writes).
-"""
+"""Sync Dime! Confirmation Note PDFs from Gmail IMAP into SQLite and optionally Notion."""
 
 from __future__ import annotations
 
@@ -17,13 +14,32 @@ from src.config import Config, load_config
 from src.dime_parser import DimeParseError, ParsedTrade, parse_confirmation_pdf
 from src.gmail_client import GmailClient
 from src.ledger import HoldingRecord, Ledger
+from src.notion_sync import (
+    NotionHoldingPage,
+    NotionSyncClient,
+    build_holding_basis_properties,
+    build_trade_log_properties,
+    diff_notion_properties,
+)
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
+class NotionTradeSyncStats:
+    """Counts of Notion Investment & Trade Log operations performed (or previewed)."""
+
+    enabled: bool = False
+    holdings_created: int = 0
+    holdings_updated: int = 0
+    holdings_skipped: int = 0
+    trades_created: int = 0
+    trades_skipped: int = 0
+
+
+@dataclass
 class SyncResult:
-    """Summary of a Gmail -> SQLite trade sync run."""
+    """Summary of a Gmail -> SQLite (and optional Notion) trade sync run."""
 
     dry_run: bool
     emails_matched: int = 0
@@ -35,6 +51,7 @@ class SyncResult:
     updated_tickers: list[str] = field(default_factory=list)
     updated_holdings: list[HoldingRecord] = field(default_factory=list)
     all_holdings: list[HoldingRecord] = field(default_factory=list)
+    notion: NotionTradeSyncStats = field(default_factory=NotionTradeSyncStats)
     errors: list[str] = field(default_factory=list)
 
 
@@ -49,6 +66,105 @@ def _validate_since(raw_since: str | date | None) -> date | None:
         raise ValueError(f"Invalid --since date {raw_since!r}; expected YYYY-MM-DD.") from exc
 
 
+def sync_ledger_to_notion(
+    ledger: Ledger,
+    config: Config,
+    notion: NotionSyncClient,
+    *,
+    dry_run: bool = False,
+) -> NotionTradeSyncStats:
+    """Sync holdings cost basis and missing trade logs from SQLite to Notion.
+
+    - Auto-creates missing ticker rows in ``Dime Investment``.
+    - Patches ``Current Shares``, ``Avg Price USD``, ``Cost ($)``, and ``Status``
+      only when rounded values differ (skipping unchanged rows).
+    - Creates missing ``Dime Trade Logs`` rows linked to ``Dime Investment``.
+    - Makes zero Notion write calls when ``dry_run=True``.
+    """
+    if not config.notion_holdings_db_id or not config.notion_trades_db_id:
+        raise ValueError(
+            "Missing NOTION_HOLDINGS_DB_ID or NOTION_TRADES_DB_ID in environment / .env."
+        )
+
+    stats = NotionTradeSyncStats(enabled=True)
+
+    notion_holdings = notion.fetch_holdings(config.notion_holdings_db_id)
+    holdings_by_ticker: dict[str, NotionHoldingPage] = {
+        h.ticker: h for h in notion_holdings if h.ticker
+    }
+    existing_trade_keys = notion.fetch_trade_keys(config.notion_trades_db_id)
+
+    ticker_to_page_id: dict[str, str] = {}
+
+    # 1. Upsert Dime Investment holdings
+    for holding in ledger.get_all_holdings():
+        existing_page = holdings_by_ticker.get(holding.ticker)
+        if existing_page is None:
+            stats.holdings_created += 1
+            if dry_run:
+                ticker_to_page_id[holding.ticker] = f"dry-run-holding-{holding.ticker}"
+            else:
+                props = build_holding_basis_properties(
+                    holding,
+                    include_ticker=True,
+                    default_asset_type="Individual Stock",
+                )
+                created = notion.create_page(config.notion_holdings_db_id, props)
+                page_id = str(created["id"])
+                ticker_to_page_id[holding.ticker] = page_id
+                ledger.set_holding_notion_page_id(holding.ticker, page_id)
+        else:
+            page_id = existing_page.page_id
+            ticker_to_page_id[holding.ticker] = page_id
+            if not dry_run and holding.notion_page_id != page_id:
+                ledger.set_holding_notion_page_id(holding.ticker, page_id)
+
+            desired_props = build_holding_basis_properties(holding, include_ticker=False)
+            patch_props = diff_notion_properties(existing_page.properties, desired_props)
+            if patch_props:
+                stats.holdings_updated += 1
+                if not dry_run:
+                    notion.update_page(page_id, patch_props)
+            else:
+                stats.holdings_skipped += 1
+
+    # 2. Create missing Dime Trade Logs linked to Dime Investment
+    for trade in ledger.get_trades():
+        investment_page_id = ticker_to_page_id.get(trade.ticker)
+        if not investment_page_id:
+            logger.warning(
+                "Skipping Notion Trade Log for %s (%s): no matching Investment page ID.",
+                trade.order_id,
+                trade.ticker,
+            )
+            continue
+
+        existing_trade_page_id = (
+            existing_trade_keys.get((trade.order_id, investment_page_id))
+            or existing_trade_keys.get((trade.order_id, ""))
+        )
+        if trade.notion_page_id or existing_trade_page_id:
+            stats.trades_skipped += 1
+            if not dry_run and not trade.notion_page_id and existing_trade_page_id:
+                ledger.set_trade_notion_page_id(
+                    trade.order_id, trade.ticker, existing_trade_page_id
+                )
+            continue
+
+        stats.trades_created += 1
+        if not dry_run:
+            trade_props = build_trade_log_properties(
+                trade,
+                investment_page_id=investment_page_id,
+            )
+            created_trade = notion.create_page(config.notion_trades_db_id, trade_props)
+            trade_page_id = str(created_trade["id"])
+            ledger.set_trade_notion_page_id(trade.order_id, trade.ticker, trade_page_id)
+            existing_trade_keys[(trade.order_id, investment_page_id)] = trade_page_id
+
+    return stats
+
+
 def run_sync_trades(
     config: Config,
     *,
@@ -57,12 +173,14 @@ def run_sync_trades(
     since: str | date | None = None,
     db_path: str | Path | None = None,
     mailbox: str = "INBOX",
+    sync_notion: bool = False,
     gmail_client: GmailClient | None = None,
+    notion_client: NotionSyncClient | None = None,
 ) -> SyncResult:
-    """Fetch unprocessed Dime! confirmation emails, parse PDFs, and update SQLite.
+    """Fetch unprocessed Dime! confirmation emails, parse PDFs, and update SQLite (+ optional Notion).
 
     When ``dry_run=True``, all reads come from a read-only snapshot copied into
-    memory so zero writes are made to the SQLite database file on disk.
+    memory so zero writes are made to SQLite or Notion.
     """
     if limit is not None and limit < 1:
         raise ValueError("--limit must be a positive integer.")
@@ -89,15 +207,39 @@ def run_sync_trades(
         else GmailClient(config.gmail_address, config.gmail_app_password)
     )
 
+    def _handle_skipped(_message_id: str, _subject: str) -> None:
+        result.emails_matched += 1
+        result.emails_skipped += 1
+
     with ledger_ctx as ledger, client_ctx as client:
-        for email_msg in client.iter_confirmation_emails(since=since_date, mailbox=mailbox):
+        for email_msg in client.iter_confirmation_emails(
+            since=since_date,
+            mailbox=mailbox,
+            skip_message_ids=ledger.is_email_processed,
+            on_skipped=_handle_skipped,
+        ):
             result.emails_matched += 1
 
+            # Defensive check in case an already-processed email slipped past header check
             if ledger.is_email_processed(email_msg.message_id):
                 result.emails_skipped += 1
                 continue
 
+            if not email_msg.attachments:
+                logger.warning(
+                    "Confirmation Note email %s (%r) has 0 PDF attachments; "
+                    "not marking in processed_emails.",
+                    email_msg.message_id,
+                    email_msg.subject,
+                )
+                result.emails_processed += 1
+                if limit is not None and result.emails_processed >= limit:
+                    break
+                continue
+
             email_had_error = False
+            trades_parsed_in_email = 0
+
             for attachment in email_msg.attachments:
                 try:
                     trades = parse_confirmation_pdf(
@@ -115,6 +257,7 @@ def run_sync_trades(
                     continue
 
                 result.pdfs_parsed += 1
+                trades_parsed_in_email += len(trades)
                 for trade in trades:
                     inserted = ledger.record_trade(trade)
                     if inserted:
@@ -123,7 +266,15 @@ def run_sync_trades(
                     else:
                         result.duplicate_trades += 1
 
-            if not email_had_error:
+            if trades_parsed_in_email == 0 and not email_had_error:
+                logger.warning(
+                    "Confirmation Note email %s (%r) parsed 0 trades from %d PDF(s); "
+                    "not marking in processed_emails.",
+                    email_msg.message_id,
+                    email_msg.subject,
+                    len(email_msg.attachments),
+                )
+            elif not email_had_error:
                 ledger.mark_email_processed(
                     email_msg.message_id,
                     subject=email_msg.subject,
@@ -140,6 +291,20 @@ def run_sync_trades(
             if (h := ledger.get_holding(ticker)) is not None
         ]
         result.all_holdings = ledger.get_all_holdings()
+
+        if sync_notion:
+            notion_ctx = (
+                nullcontext(notion_client)
+                if notion_client is not None
+                else NotionSyncClient(config.notion_token)
+            )
+            with notion_ctx as notion:
+                result.notion = sync_ledger_to_notion(
+                    ledger,
+                    config,
+                    notion,
+                    dry_run=dry_run,
+                )
 
     return result
 
@@ -200,8 +365,8 @@ def format_holdings_table(holdings: Sequence[HoldingRecord]) -> str:
 
 
 def format_sync_summary(result: SyncResult) -> str:
-    """Format a human-readable summary of synced trades and updated holdings."""
-    mode = "DRY-RUN (no database writes)" if result.dry_run else "LIVE (committed to SQLite)"
+    """Format a human-readable summary of synced trades, holdings, and optional Notion sync."""
+    mode = "DRY-RUN (no database/Notion writes)" if result.dry_run else "LIVE (committed)"
     lines = [
         f"=== Dime! Trade Sync [{mode}] ===",
         (
@@ -216,6 +381,17 @@ def format_sync_summary(result: SyncResult) -> str:
             f"Errors: {len(result.errors)}"
         ),
     ]
+
+    if result.notion.enabled:
+        verb = "Would sync" if result.dry_run else "Synced"
+        lines.append(
+            f"Notion ({verb}): "
+            f"Holdings +{result.notion.holdings_created} created / "
+            f"~{result.notion.holdings_updated} updated / "
+            f"={result.notion.holdings_skipped} unchanged | "
+            f"Trade Logs +{result.notion.trades_created} created / "
+            f"={result.notion.trades_skipped} existing"
+        )
 
     if result.new_trades:
         lines.append("")
@@ -243,12 +419,17 @@ def format_sync_summary(result: SyncResult) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Sync Dime! Confirmation Note PDFs from Gmail IMAP into local SQLite."
+        description="Sync Dime! Confirmation Note PDFs from Gmail IMAP into SQLite and optionally Notion."
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Simulate parsing and cost-basis updates in memory without writing to SQLite.",
+        help="Simulate parsing and updates in memory without writing to SQLite or Notion.",
+    )
+    parser.add_argument(
+        "--sync-notion",
+        action="store_true",
+        help="Also sync missing Dime Trade Logs and updated Dime Investment basis to Notion.",
     )
     parser.add_argument(
         "--limit",
@@ -288,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         since=args.since,
         db_path=args.db,
         mailbox=args.mailbox,
+        sync_notion=args.sync_notion,
     )
     print(format_sync_summary(result))
     return 1 if result.errors else 0

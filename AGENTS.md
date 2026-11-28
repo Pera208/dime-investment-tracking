@@ -1,0 +1,209 @@
+# AGENTS.md — Dime! Investment Tracking (`dime-investment-tracking`)
+
+> **Role Split:**
+> - **Google AI Studio Build:** Implements Python modules, tests, and CLI/cron scripts in this repo.
+> - **Gemini (Planner & Reviewer):** Owns architecture, Notion schemas, and audits code before live runs.
+> - **Oracle Cloud Ubuntu VPS:** Runs the scheduled cron jobs and stores the local SQLite ledger (`data/portfolio.db`).
+
+---
+
+## 1. Project Goal & Architecture
+
+Automate tracking of a personal US stock & ETF portfolio (KKP Dime! Securities) from Gmail confirmation emails into a local SQLite ledger and sync live prices, FX P/L, and daily snapshots to Notion.
+
+**Core Principle:**
+- **SQLite (`data/portfolio.db`)** is the operational source of truth for processed emails, raw trades, and weighted-average cost basis (`Current Shares`, `Cost ($)`, `Cost (฿)`).
+- **Notion** is the dashboard and AI/MCP query layer.
+- **Zero-Drift Anchor:** Never update portfolio values incrementally. Always compute `Value ($) = Current Shares * Live Price` and `Value (฿) = Value ($) * Live USD/THB` from scratch.
+
+```text
+Gmail (no-reply@dime.co.th)
+   ├── Confirmation Note PDFs ──▶ [sync_trades.py]  ──▶ SQLite (trades, holdings) ──▶ Notion Trade Logs + Holdings
+   └── Monthly Statement PDFs ──▶ [reconcile/funds] ──▶ SQLite / Mutual Funds (Phase 2)
+Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings + KPI Cards
+Daily EOD (06:00 ICT)         ──▶ [sync_history.py] ──▶ Notion Portfolio History
+```
+
+---
+
+## 2. Environment & Credentials (`.env`)
+
+Never commit `.env` or `data/`. Keep both in `.gitignore`.
+
+```env
+NOTION_TOKEN=ntn_...
+NOTION_HOLDINGS_DB_ID=40c06c84a47e8025b1d9f0f125f26f45
+NOTION_TRADES_DB_ID=40c06c84a47e8031b5fcdccb03b927d6
+NOTION_HISTORY_DB_ID=42606c84a47e810fb9bce9d07083e7de
+NOTION_KPI_DB_ID=42606c84a47e8139abd6d205ca865f3e
+
+GMAIL_ADDRESS=your_email@gmail.com
+GMAIL_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx
+DIME_PDF_PASSWORD=                  # Optional: only used if PDF is encrypted
+INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gross Amount ($146.81)
+```
+
+---
+
+## 3. Gmail Ingestion & PDF Parsing Rules
+
+### Email Filters
+- **Sender:** `no-reply@dime.co.th`
+- **Trade Confirmations Subject:** Contains `Confirmation Note` or `ใบยืนยันการซื้อขาย`
+- **Monthly Statements Subject:** Contains `Monthly Statement` or `สรุปข้อมูลการลงทุน`
+
+### Critical PDF Extraction Rule
+- **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
+- If a PDF is password-protected (`reader.is_encrypted`), decrypt in-memory first (e.g., via `pikepdf` or `pypdf` into `BytesIO`) using `DIME_PDF_PASSWORD`, then open with `pdfplumber`.
+
+### Confirmation Note (`Order History`) Layout
+Each trade row spans 2 lines in `pdfplumber` output:
+```text
+013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05
+[ARCX] 4,952.24 8.10 0.00 4,960.33
+```
+- **Line 1:** `Order ID`, `Settlement Date` (`DD/MM/YYYY` → convert to ISO `YYYY-MM-DD`), `Transaction Type` (`BUY` | `SEL` | `SELL` | `REW` | `EXC` | `EXP`), `Ticker` (`SCHG`), `Unit` (`4.4193257`), `Unit Price` (`33.22`), `Currency` (`USD`), `Gross USD` (`146.81`), `Fee incl. VAT USD` (`0.24`), `Withholding Tax USD` (`0.00`), `Total USD` (`147.05`).
+- **Line 2:** `[Exchange]` (`[ARCX]`, `[NASDAQ]`, `[NYSE]` — strip/ignore for ticker matching), `Gross THB` (`4,952.24`), `Fee incl. VAT THB` (`8.10`), `Withholding Tax THB` (`0.00`), `Total THB` (`4,960.33`).
+- **Multi-order PDFs:** A single PDF can contain multiple rows under `Order History`. Always parse every row in `Order History`; never read from the Page 2 summary box (`Total Buy` / `Total Sell`).
+- **Transaction Type mapping:** Map `SEL` → `SELL`, `BUY` → `BUY`.
+
+---
+
+## 4. Local SQLite Schema (`data/portfolio.db`)
+
+```sql
+CREATE TABLE IF NOT EXISTS processed_emails (
+  message_id TEXT PRIMARY KEY,
+  subject TEXT,
+  processed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trades (
+  order_id TEXT NOT NULL,
+  ticker TEXT NOT NULL,
+  trade_date TEXT NOT NULL,             -- YYYY-MM-DD
+  trade_type TEXT NOT NULL,             -- BUY, SELL, DIVIDEND
+  shares REAL NOT NULL,
+  price_usd REAL NOT NULL,
+  gross_usd REAL NOT NULL,
+  fee_usd REAL NOT NULL,
+  total_usd REAL NOT NULL,
+  total_thb REAL NOT NULL,
+  fee_thb REAL NOT NULL,
+  fx_rate_at_buy REAL NOT NULL,         -- total_thb / total_usd
+  withholding_tax_usd REAL DEFAULT 0,
+  notion_page_id TEXT,
+  PRIMARY KEY (order_id, ticker)
+);
+
+CREATE TABLE IF NOT EXISTS holdings (
+  ticker TEXT PRIMARY KEY,
+  asset_type TEXT,
+  status TEXT NOT NULL DEFAULT 'Active',
+  current_shares REAL NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  cost_thb REAL NOT NULL DEFAULT 0,
+  avg_price_usd REAL NOT NULL DEFAULT 0,
+  avg_buy_fx REAL NOT NULL DEFAULT 0,
+  notion_page_id TEXT
+);
+```
+
+---
+
+## 5. Accounting & FX Math Rules
+
+1. **Cost Convention (`INCLUDE_FEES_IN_COST`):**
+   - If `true`: `trade_cost_usd = total_usd`, `trade_cost_thb = total_thb`.
+   - If `false`: `trade_cost_usd = gross_usd`, `trade_cost_thb = gross_thb`.
+2. **Weighted-Average Cost Basis (matches Dime! app):**
+   - On `BUY`:
+     - `current_shares += shares`
+     - `cost_usd += trade_cost_usd`
+     - `cost_thb += trade_cost_thb`
+     - `avg_price_usd = cost_usd / current_shares`
+     - `avg_buy_fx = cost_thb / cost_usd`
+   - On `SELL`:
+     - `cost_usd -= shares * avg_price_usd`
+     - `cost_thb -= shares * avg_price_usd * avg_buy_fx`
+     - `current_shares -= shares`
+     - (`avg_price_usd` and `avg_buy_fx` remain unchanged on partial sells.)
+   - **Full Exit Guard:** If `abs(current_shares) < 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'`. Never delete closed rows (preserves `Trade Logs` relations).
+3. **FX Gain/Loss Decomposition (Live Sync):**
+   - `Value ($) = current_shares * live_price_usd`
+   - `Value (฿) = Value ($) * live_usd_thb`
+   - `Stock P/L (฿) = (Value ($) - cost_usd) * live_usd_thb`
+   - `FX P/L (฿) = cost_usd * (live_usd_thb - avg_buy_fx)`
+   - `Total P/L (฿) = Stock P/L (฿) + FX P/L (฿) = Value (฿) - cost_thb`
+
+---
+
+## 6. Notion Database Schemas (Exact Property Names)
+
+### `Dime Investment` (`NOTION_HOLDINGS_DB_ID`)
+- `Ticker` (title) — Clean symbol (`SCHG`, `VOO`, `BRK.B`; note Yahoo Finance uses `BRK-B`, so map `.` → `-` when querying `yfinance`!)
+- `Asset Name` (rich_text)
+- `Asset Type` (select) — `Individual Stock`, `Equity ETF`, `Bond / Cash ETF`, `Mutual Fund`, `DR`, `Gold`, `Crypto`, `Cash`
+- `Status` (select) — `Active`, `Closed`
+- `Current Shares` (number)
+- `Avg Price USD` (number)
+- `Cost ($)` (number)
+- `Current Price USD` (number)
+- `Value ($)` (number)
+- `Value (฿)` (number)
+- `P/L ($)` (formula — **read-only**, do NOT write via API)
+- `P/L %` (number — store as decimal, e.g., `0.1145` for `11.45%`)
+- `Daily %` (number — store as decimal, e.g., `0.0052` for `0.52%`)
+- `Target Weight %` (number)
+- `Last Synced` (date)
+- `Trade Logs` (relation → `Dime Trade Logs`)
+
+> **Asset Type Guard:** `sync_prices.py` MUST ONLY update rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`. Never touch `Mutual Fund`, `DR`, `Gold`, `Crypto`, or `Cash`.
+
+### `Dime Trade Logs` (`NOTION_TRADES_DB_ID`)
+- `Name` (title) — e.g. `BUY SCHG · 2026-11-17`
+- `Order ID` (rich_text)
+- `Date` (date)
+- `Type` (select) — `BUY`, `SELL`, `DIVIDEND`, `DEPOSIT`, `WITHDRAWAL`
+- `Investment` (relation → `Dime Investment`)
+- `Shares` (number)
+- `Price USD` (number)
+- `Total USD` (number)
+- `Total THB` (number)
+- `FX Rate` (number)
+- `Fee & VAT (THB)` (number)
+- `Withholding Tax USD` (number)
+
+### `Dime Portfolio History` (`NOTION_HISTORY_DB_ID`)
+- `Snapshot` (title) — `YYYY-MM-DD`
+- `Date` (date)
+- `Value USD` (number)
+- `Value THB` (number)
+- `Cost USD` (number)
+- `P/L USD` (number)
+- `P/L %` (number — decimal)
+- `USD/THB` (number)
+
+### `Dime KPI Cards` (`NOTION_KPI_DB_ID`)
+Update the 4 existing rows matched by `Order` (`1..4`):
+- `Order = 1`: `Metric = "Total Value (USD)"`, `Value = "$9,388.56"`, `Detail = "Cost $9,046.91"`
+- `Order = 2`: `Metric = "Total Value (THB)"`, `Value = "฿316,395"`, `Detail = "FX 33.70 THB/USD"`
+- `Order = 3`: `Metric = "Unrealized P/L"`, `Value = "+$341.65 (+3.78%)"`, `Detail = "25 active holdings"`
+- `Order = 4`: `Metric = "Sync Status"`, `Value = "Live · 16:45 ICT"`, `Detail = "Today +$24.10 (+0.26%)"`
+
+---
+
+## 7. Engineering & API Constraints
+
+- **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
+- **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`.
+- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
+
+---
+
+## 8. Implementation Milestones
+
+1. **Milestone 1 — Core Ledger & PDF Parser:** `config.py`, `ledger.py` (SQLite), `dime_parser.py` (`pdfplumber`), + `pytest` unit tests using sample `Order History` text.
+2. **Milestone 2 — Gmail Ingestion & Backfill:** `gmail_client.py` (IMAP + App Password), `sync_trades.py`, `backfill.py` (with `--dry-run`).
+3. **Milestone 3 — Market Data & Notion Sync:** `market_data.py` (`yfinance` + `USDTHB=X`), `notion_sync.py`, `sync_prices.py`, `sync_history.py`.
+4. **Milestone 4 — Monthly Statement Reconciler (Optional):** Parse `Monthly Statement` PDFs to cross-check share counts and update `KKP NDQ100-UH-E` (`Mutual Fund`).

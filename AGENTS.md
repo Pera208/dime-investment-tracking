@@ -59,6 +59,7 @@ IGNORED_TICKERS=                    # Optional: comma-separated tickers to skip 
 - **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
 - If a PDF is password-protected (`reader.is_encrypted`), decrypt in-memory first (e.g., via `pikepdf` or `pypdf` into `BytesIO`) using `DIME_PDF_PASSWORD`, then open with `pdfplumber`.
 - Silence `pdfminer` stderr spam with `logging.getLogger("pdfminer").setLevel(logging.ERROR)`.
+- **Monthly Statement Faux-Bold Doubling:** Dime! Monthly Statement PDFs simulate bold text by doubling every character in bold tokens (e.g., `KKKKPPNNDDQQ110000--UUHH--EE`, `SSCCHHGG`, `++55..4455%%`, `77,,338811..3366`). `src/dime_parser.py` collapses any token `t` where `len(t) >= 2`, `len(t) % 2 == 0`, and `t[0::2] == t[1::2]` to `t[::2]` via `_dedupe_faux_bold_line` (applied once per line) before parsing Mutual Fund and Offshore rows, and `src/sync_monthly.py` normalizes tickers with `re.sub(r"\s+", "", name).upper()` when matching against Notion `Dime Investment` tickers and `IGNORED_TICKERS`.
 
 ### Confirmation Note (`Order History`) Layout
 Each trade row spans 2 lines in `pdfplumber` output:
@@ -277,5 +278,11 @@ Update the 4 existing rows matched by `Order` (`1..4`):
   - Added Monthly Statement IMAP header-first fetcher (`Monthly Statement` / `สรุปข้อมูลการลงทุน`) and `pdfplumber` page parser (`parse_monthly_statement_pages`) for Page 2 Mutual Funds and Pages 5–6 Offshore US Stock/ETF share counts.
   - `src/sync_monthly.py` (`--dry-run`, `--pdf`, `--since`, `--db`, `--mailbox`) updates matching Notion Mutual Fund rows (`Current Shares`, `Value (฿)`, `Value ($)`, `P/L %`, `Status = Active`, `Last Synced`) with diff-skip while skipping `IGNORED_TICKERS`, and reconciles Offshore US share counts against SQLite (emitting a `WARNING` for any mismatch `> 1e-4`, e.g., stock splits like `SNDK`).
 - **Verification:** Added unit tests across `tests/test_ledger.py`, `tests/test_parser.py`, `tests/test_gmail_sync.py`, `tests/test_market_and_notion.py`, and new `tests/test_monthly_sync.py` (all 37 `pytest` tests passing locally with zero live Gmail/Notion calls).
+
+### 2026-11-28 — Milestone 4 Audit Fix (Real Monthly Statement Faux-Bold & Whitespace Normalization)
+- **Faux-Bold Deduplication & Column Parsing (`src/dime_parser.py`):** Real Dime! Monthly Statement PDFs simulate bold text by doubling every character in bold tokens (`KKKKPPNNDDQQ110000--UUHH--EE`, `SSCCHHGG`, `++55..4455%%`, `77,,338811..3366`) and include a Portfolio Weight `%` column (and signed Return THB column on Mutual Funds). Added `_dedupe_faux_bold_line()` (applied once per line in `parse_monthly_statement_pages` so both `parse_monthly_statement_text` and `parse_monthly_statement_pdf` clean lines without double-deduping short tokens like `AA`), and updated Mutual Fund / Offshore regexes to accept the optional weight `%` and signed return columns.
+- **Whitespace-Normalized Ticker Matching (`src/sync_monthly.py`):** Added `normalize_ticker_key()` (`re.sub(r"\s+", "", name).upper()`) for matching Mutual Fund names against both Notion `Dime Investment` tickers (`KKPNDQ100-UH-E` ↔ `KKP NDQ100-UH-E`) and `IGNORED_TICKERS` (`KKPUS500-UH-E` ↔ `KKP US500-UH-E`).
+- **Verification:** Added `test_faux_bold_real_monthly_statement_lines_and_whitespace_normalized_matching` in `tests/test_monthly_sync.py` using the real doubled-character Mutual Fund and Offshore lines (all 38 `pytest` tests passing locally).
+
 
 

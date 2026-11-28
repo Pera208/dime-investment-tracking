@@ -377,3 +377,147 @@ def test_sync_monthly_local_pdf_diff_skips_unchanged_and_falls_back_to_statement
     assert res.funds_updated == 0
     assert res.funds_unchanged == 1
     assert writes == []
+
+
+def test_faux_bold_real_monthly_statement_lines_and_whitespace_normalized_matching(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from src.dime_parser import _dedupe_faux_bold_line, parse_monthly_statement_text
+
+    raw_mf_line = (
+        "KKKKPPNNDDQQ110000--UUHH--EE 0.90% 408.0352 17.1554 18.0900 "
+        "++55..4455%% ++338811..3355 77,,338811..3366"
+    )
+    raw_ignored_mf_line = (
+        "KKKKPPUUSS550000--UUHH--EE 0.50% 200.0000 12.0000 13.0000 "
+        "++88..3333%% ++220000..0000 22,,660000..0000"
+    )
+    raw_offshore_line = (
+        "SSCCHHGG 10.62% 28.0564373 30.79 34.32 ++1111..4455%% ++9988..9911 996622..9900"
+    )
+
+    assert _dedupe_faux_bold_line(raw_mf_line) == (
+        "KKPNDQ100-UH-E 0.90% 408.0352 17.1554 18.0900 +5.45% +381.35 7,381.36"
+    )
+    assert _dedupe_faux_bold_line(raw_offshore_line) == (
+        "SCHG 10.62% 28.0564373 30.79 34.32 +11.45% +98.91 962.90"
+    )
+
+    joined_statement_text = (
+        "Mutual Fund Portfolio (กองทุนรวม)\n"
+        f"{raw_mf_line}\n"
+        f"{raw_ignored_mf_line}\n"
+        "Offshore Securities Portfolio (หลักทรัพย์ต่างประเทศ)\n"
+        f"{raw_offshore_line}\n"
+    )
+    parsed = parse_monthly_statement_text(joined_statement_text)
+    assert len(parsed.mutual_funds) == 2
+    mf = parsed.mutual_funds[0]
+    assert mf.fund_name == "KKPNDQ100-UH-E"
+    assert mf.units == pytest.approx(408.0352)
+    assert mf.avg_cost_thb == pytest.approx(17.1554)
+    assert mf.nav_per_unit == pytest.approx(18.09)
+    assert mf.total_return_pct == pytest.approx(0.0545)
+    assert mf.current_value_thb == pytest.approx(7381.36)
+
+    assert len(parsed.offshore_holdings) == 1
+    assert parsed.offshore_holdings[0].ticker == "SCHG"
+    assert parsed.offshore_holdings[0].shares == pytest.approx(28.0564373)
+
+    # End-to-end sync: KKPNDQ100-UH-E matches Notion's "KKP NDQ100-UH-E",
+    # and KKPUS500-UH-E matches IGNORED_TICKERS="KKP US500-UH-E"
+    db_file = tmp_path / "portfolio.db"
+    with Ledger(db_file, include_fees_in_cost=True) as ledger:
+        ledger.record_trade(
+            TradeRecord(
+                order_id="019999",
+                ticker="SCHG",
+                trade_date="2026-11-17",
+                trade_type="BUY",
+                shares=28.0564373,
+                price_usd=30.79,
+                gross_usd=863.86,
+                fee_usd=0.0,
+                total_usd=863.86,
+                gross_thb=29371.24,
+                total_thb=29371.24,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+
+    dummy_pdf = tmp_path / "real_monthly.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_pages",
+        lambda pdf_source, password=None: [
+            "KKP Dime! Monthly Statement\nUSD/THB: 34.00\n",
+            f"Mutual Fund Portfolio\n{raw_mf_line}\n{raw_ignored_mf_line}\n",
+            "Gold\n",
+            "Thai\n",
+            f"Offshore Securities Portfolio\n{raw_offshore_line}\n",
+        ],
+    )
+
+    cfg = Config(
+        db_path=db_file,
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        ignored_tickers=frozenset({"KKP US500-UH-E"}),
+    )
+
+    holdings_pages = [
+        _notion_mf_page(
+            page_id="pg-ndq-spaced",
+            ticker="KKP NDQ100-UH-E",
+            shares=350.0,
+            value_thb=6000.0,
+            value_usd=176.47,
+            pl_pct=0.02,
+        ),
+        _notion_mf_page(
+            page_id="pg-us500-spaced",
+            ticker="KKP US500-UH-E",
+            shares=200.0,
+            value_thb=2500.0,
+            value_usd=73.53,
+            pl_pct=0.05,
+        ),
+    ]
+    recorded_patches: list[tuple[str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.method == "PATCH":
+            recorded_patches.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+            return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_monthly(
+            cfg,
+            dry_run=False,
+            pdf_path=dummy_pdf,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=datetime(2026, 11, 28, 9, 30, 0, tzinfo=ICT_TZ),
+        )
+
+    assert res.funds_updated == 1
+    assert res.funds_ignored == 1
+    assert res.funds_unmatched == 0
+    assert res.offshore_checked == 1
+    assert res.discrepancies == []
+
+    assert len(recorded_patches) == 1
+    path, body = recorded_patches[0]
+    assert path == "/v1/pages/pg-ndq-spaced"
+    props = body["properties"]
+    assert props["Current Shares"]["number"] == pytest.approx(408.0352)
+    assert props["Value (฿)"]["number"] == pytest.approx(7381.36)
+    assert props["Value ($)"]["number"] == pytest.approx(round(7381.36 / 34.0, 2))
+    assert props["P/L %"]["number"] == pytest.approx(0.0545)
+

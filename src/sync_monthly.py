@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -42,6 +43,11 @@ from src.sync_prices import ICT_TZ
 logger = logging.getLogger(__name__)
 
 SHARE_RECONCILE_TOLERANCE = 1e-4
+
+
+def normalize_ticker_key(name: str) -> str:
+    """Normalize ticker/fund names by stripping all whitespace and uppercasing."""
+    return re.sub(r"\s+", "", name).upper()
 
 
 @dataclass(frozen=True)
@@ -140,10 +146,11 @@ def reconcile_offshore_shares(
     checked = 0
     discrepancies: list[ShareDiscrepancy] = []
     seen_tickers: set[str] = set()
+    ignored_keys = frozenset(normalize_ticker_key(t) for t in ignored_tickers)
 
     for snap in statement_holdings:
         ticker = snap.ticker.strip().upper()
-        if not ticker or ticker in ignored_tickers:
+        if not ticker or normalize_ticker_key(ticker) in ignored_keys:
             continue
         seen_tickers.add(ticker)
         checked += 1
@@ -174,7 +181,7 @@ def reconcile_offshore_shares(
     if statement_holdings:
         for ticker, local in sorted(sqlite_holdings.items()):
             clean = ticker.strip().upper()
-            if clean in seen_tickers or clean in ignored_tickers:
+            if clean in seen_tickers or normalize_ticker_key(clean) in ignored_keys:
                 continue
             if local.status == "Active" and local.current_shares > tolerance:
                 checked += 1
@@ -209,11 +216,16 @@ def _sync_statement_mutual_funds(
     dry_run: bool,
     result: MonthlySyncResult,
 ) -> None:
+    ignored_keys = frozenset(normalize_ticker_key(t) for t in ignored_tickers)
+    holdings_by_key = {
+        normalize_ticker_key(k): page for k, page in holdings_by_ticker.items() if k
+    }
+
     for fund in mutual_funds:
-        key = fund.fund_name.strip().upper()
+        key = normalize_ticker_key(fund.fund_name)
         value_usd = fund.current_value_thb / usd_thb if usd_thb > 0 else 0.0
 
-        if key in ignored_tickers:
+        if key in ignored_keys:
             result.funds_ignored += 1
             result.mutual_funds.append(
                 MutualFundSyncItem(
@@ -228,7 +240,7 @@ def _sync_statement_mutual_funds(
             logger.info("Skipping ignored Mutual Fund ticker %r (in IGNORED_TICKERS).", fund.fund_name)
             continue
 
-        page = holdings_by_ticker.get(key)
+        page = holdings_by_key.get(key)
         if page is None:
             result.funds_unmatched += 1
             result.mutual_funds.append(
@@ -422,7 +434,9 @@ def run_sync_monthly(
         if notion_ctx is not None:
             with notion_ctx as notion:
                 holdings_pages = notion.fetch_holdings(config.notion_holdings_db_id)
-                holdings_by_ticker = {h.ticker.upper(): h for h in holdings_pages if h.ticker}
+                holdings_by_ticker = {
+                    normalize_ticker_key(h.ticker): h for h in holdings_pages if h.ticker
+                }
 
                 for stmt, email_meta in parsed_statements:
                     if stmt.mutual_funds:

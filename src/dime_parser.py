@@ -99,13 +99,15 @@ _MF_IGNORED_PREFIXES = (
 )
 
 # Primary Page 2 Mutual Fund row:
-# Fund Name | Units | Average Cost | NAV/Unit | Total Return (%) | Current Value (THB)
+# Fund Name | [Weight %] | Units | Average Cost | NAV/Unit | Total Return (%) | [Return THB] | Current Value (THB)
 _MF_ROW_PRIMARY_RE = re.compile(
     rf"^(?P<fund_name>[A-Z0-9][A-Za-z0-9\s\-&()./]+?)\s+"
+    rf"(?:{_NUM}%\s+)?"
     rf"(?P<units>{_NUM})\s+"
     rf"(?P<avg_cost>{_NUM})\s+"
     rf"(?P<nav>{_NUM})\s+"
     rf"(?P<ret_pct>{_SIGNED_PCT})\s+"
+    rf"(?:(?:\({_NUM}\)|{_SIGNED_NUM})\s+)?"
     rf"(?P<value_thb>{_NUM})(?:\s*THB)?$",
     re.IGNORECASE,
 )
@@ -113,11 +115,12 @@ _MF_ROW_PRIMARY_RE = re.compile(
 # Alternate Page 2 Mutual Fund row where Current Value precedes Return THB + Return (%)
 _MF_ROW_ALT_RE = re.compile(
     rf"^(?P<fund_name>[A-Z0-9][A-Za-z0-9\s\-&()./]+?)\s+"
+    rf"(?:{_NUM}%\s+)?"
     rf"(?P<units>{_NUM})\s+"
     rf"(?P<avg_cost>{_NUM})\s+"
     rf"(?P<nav>{_NUM})\s+"
     rf"(?P<value_thb>{_NUM})\s+"
-    rf"(?:{_SIGNED_NUM}\s+)?"
+    rf"(?:(?:\({_NUM}\)|{_SIGNED_NUM})\s+)?"
     rf"(?P<ret_pct>{_SIGNED_PCT})$",
     re.IGNORECASE,
 )
@@ -134,6 +137,7 @@ _OFFSHORE_ROW_RE = re.compile(
     rf"^(?P<ticker>[A-Z][A-Z0-9.\-]{{0,9}})"
     rf"(?:\s+\[[^\]]+\])?"
     rf"(?:\s+(?![0-9])[A-Za-z0-9&.,'()/\-\s]+?)?"
+    rf"(?:\s+{_NUM}%)?"
     rf"\s+(?P<shares>{_NUM})"
     rf"\s+(?:USD\s+)?{_NUM}"
     rf"\s+(?:USD\s+)?{_NUM}",
@@ -440,6 +444,23 @@ def parse_confirmation_pdf(
 # ---------------------------------------------------------------------------
 
 
+def _dedupe_faux_bold_line(line: str) -> str:
+    """Collapse Dime! Monthly Statement faux-bold tokens where every character is doubled.
+
+    Replaces any whitespace-delimited token ``t`` where ``len(t) >= 2``,
+    ``len(t) % 2 == 0``, and ``t[0::2] == t[1::2]`` with ``t[::2]``.
+    """
+    tokens = [
+        t[::2] if (len(t) >= 2 and len(t) % 2 == 0 and t[0::2] == t[1::2]) else t
+        for t in line.split()
+    ]
+    return " ".join(tokens)
+
+
+def _dedupe_faux_bold_text(text: str) -> str:
+    return "\n".join(_dedupe_faux_bold_line(line) for line in text.splitlines())
+
+
 def _parse_mutual_funds_from_text(text: str) -> list[MutualFundHolding]:
     lines = [line.strip() for line in text.splitlines()]
     has_header = any(_MF_SECTION_HEADER_RE.search(line) for line in lines)
@@ -537,14 +558,15 @@ def _parse_offshore_holdings_from_text(
 
 def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatement:
     """Parse Mutual Fund holdings (Page 2) and Offshore US share counts (Pages 5–6)."""
-    full_text = "\n".join(pages)
+    cleaned_pages = [_dedupe_faux_bold_text(page) for page in pages]
+    full_text = "\n".join(cleaned_pages)
 
     fx_match = _STATEMENT_FX_RE.search(full_text)
     statement_usd_thb = float(fx_match.group(1)) if fx_match else None
 
     # Mutual Funds: prefer Page 2 (index 1) when multi-page, with fallback across all pages
-    if len(pages) >= 2:
-        mutual_funds = _parse_mutual_funds_from_text(pages[1])
+    if len(cleaned_pages) >= 2:
+        mutual_funds = _parse_mutual_funds_from_text(cleaned_pages[1])
         if not mutual_funds:
             mutual_funds = _parse_mutual_funds_from_text(full_text)
     else:
@@ -553,8 +575,8 @@ def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatemen
     mf_names = frozenset(mf.fund_name.upper() for mf in mutual_funds)
 
     # Offshore US Stock/ETF holdings: prefer Pages 5–6 (indices 4..5+) when present
-    if len(pages) >= 5:
-        offshore_text = "\n".join(pages[4:])
+    if len(cleaned_pages) >= 5:
+        offshore_text = "\n".join(cleaned_pages[4:])
         offshore_holdings = _parse_offshore_holdings_from_text(
             offshore_text,
             exclude_names=mf_names,

@@ -1,5 +1,6 @@
 .env
 AI_STUDIO.md
+package.json
 data/
 .venv/
 __pycache__/

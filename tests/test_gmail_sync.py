@@ -381,3 +381,87 @@ def test_zero_pdf_or_zero_trade_confirmation_warns_and_is_not_marked_processed(
         assert ledger.is_email_processed("<msg-no-pdf@dime.co.th>") is False
         assert ledger.is_email_processed("<msg-empty-pdf@dime.co.th>") is False
 
+
+def test_non_us_mutual_fund_confirmation_logs_info_and_marks_processed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    raw_emails = [
+        _build_raw_email(
+            message_id="<msg-mf-th@dime.co.th>",
+            subject="ใบยืนยันการซื้อขายหลักทรัพย์ 20/11/2026",
+            attachments=[("mf_confirm.pdf", b"PDF_THAI_MF", "application/pdf")],
+        ),
+        _build_raw_email(
+            message_id="<msg-mf-en@dime.co.th>",
+            subject="KKP Dime! Confirmation Note - 21/11/2026",
+            attachments=[("mf_en.pdf", b"PDF_EN_MF", "application/pdf")],
+        ),
+    ]
+    pdf_map = {
+        b"PDF_THAI_MF": "ใบยืนยันการซื้อขายกองทุนรวม\nKKP NDQ100-UH-E 100.00 หน่วย 1,500.00 THB\n",
+        b"PDF_EN_MF": "Mutual Fund Confirmation Note\nKKP US500-UH-E 50.00 Units 750.00 THB\n",
+    }
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_text",
+        lambda pdf_source, password=None: pdf_map[pdf_source],
+    )
+
+    db_file = tmp_path / "portfolio.db"
+    cfg = Config(
+        db_path=db_file,
+        gmail_address="user@gmail.com",
+        gmail_app_password="app-pass",
+        include_fees_in_cost=True,
+    )
+
+    fake_imap_1 = FakeIMAP4SSL(raw_emails)
+    client_1 = GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_1)
+    with caplog.at_level(logging.INFO, logger="src.sync_trades"), client_1:
+        res_1 = sync_trades.run_sync_trades(cfg, dry_run=False, gmail_client=client_1)
+
+    assert res_1.emails_processed == 2
+    assert res_1.non_us_emails_skipped == 2
+    assert res_1.new_trades == []
+
+    info_msgs = [rec.message for rec in caplog.records if rec.levelno == logging.INFO]
+    warn_msgs = [rec.message for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert sum("Skipped non-US confirmation note" in m for m in info_msgs) == 2
+    assert warn_msgs == []
+
+    # Both non-US emails MUST be marked in processed_emails so they aren't re-downloaded
+    with Ledger(db_file) as ledger:
+        assert ledger.is_email_processed("<msg-mf-th@dime.co.th>") is True
+        assert ledger.is_email_processed("<msg-mf-en@dime.co.th>") is True
+
+    # Second run skips both at header phase with zero RFC822 fetches
+    fake_imap_2 = FakeIMAP4SSL(raw_emails)
+    client_2 = GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_2)
+    with client_2:
+        res_2 = sync_trades.run_sync_trades(cfg, dry_run=False, gmail_client=client_2)
+
+    assert res_2.emails_skipped == 2
+    assert res_2.emails_processed == 0
+    assert all(parts != "(RFC822)" for _, parts in fake_imap_2.fetch_calls)
+
+
+def test_gmail_client_fetches_monthly_statements_and_skips_confirmations() -> None:
+    from src.gmail_client import is_monthly_statement_subject
+
+    assert is_monthly_statement_subject("[Dime!] สรุปข้อมูลการลงทุนประจำเดือน พ.ย. 2026 | Monthly Statement") is True
+    assert is_monthly_statement_subject("KKP Dime! Confirmation Note - 17/11/2026") is False
+
+    fake_imap = FakeIMAP4SSL(_sample_emails())
+    with GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap) as client:
+        statements = client.fetch_monthly_statement_emails()
+
+    assert [e.message_id for e in statements] == ["<msg-stmt-1@dime.co.th>"]
+    assert len(statements[0].attachments) == 1
+    assert statements[0].attachments[0].filename == "Dimemonth.pdf"
+    rfc822_nums = [num for num, parts in fake_imap.fetch_calls if parts == "(RFC822)"]
+    assert rfc822_nums == [b"2"]
+
+

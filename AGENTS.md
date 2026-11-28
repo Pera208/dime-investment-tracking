@@ -19,8 +19,8 @@ Automate tracking of a personal US stock & ETF portfolio (KKP Dime! Securities) 
 ```text
 Gmail (no-reply@dime.co.th)
    ├── Confirmation Note PDFs ──▶ [sync_trades.py]  ──▶ SQLite (trades, holdings) ──▶ Notion Trade Logs + Holdings
-   └── Monthly Statement PDFs ──▶ [reconcile/funds] ──▶ SQLite / Mutual Funds (Phase 2)
-Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings + KPI Cards
+   └── Monthly Statement PDFs ──▶ [sync_monthly.py] ──▶ Mutual Fund Notion Sync + Offshore Share Reconciler
+Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings (US + Gold GC=F) + KPI Cards
 Daily EOD (06:00 ICT)         ──▶ [sync_history.py] ──▶ Notion Portfolio History
 ```
 
@@ -41,6 +41,7 @@ GMAIL_ADDRESS=your_email@gmail.com
 GMAIL_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx
 DIME_PDF_PASSWORD=                  # Optional: only used if PDF is encrypted
 INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gross Amount ($146.81)
+IGNORED_TICKERS=                    # Optional: comma-separated tickers to skip in sync_monthly.py (e.g., KKP US500-UH-E)
 ```
 
 ---
@@ -52,7 +53,7 @@ INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gro
 - **Trade Confirmations Subject:** Contains `Confirmation Note` or `ใบยืนยันการซื้อขาย`
 - **Monthly Statements Subject:** Contains `Monthly Statement` or `สรุปข้อมูลการลงทุน`
 - **Header-First IMAP Fetch:** Fetch headers first via `BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]`, filter by Confirmation Note subject and already-processed `Message-ID`s, and only download full `(RFC822)` bodies for unprocessed Confirmation Notes.
-- **Empty Confirmation Guard:** If a matched Confirmation Note has `0` PDF attachments or parses `0` trades, log a warning and do NOT mark it in `processed_emails`.
+- **Empty Confirmation Guard & Non-US Skip:** If a matched Confirmation Note has `0` PDF attachments or parses `0` trades without non-US markers, log a warning and do NOT mark it in `processed_emails`. If the PDF contains Thai Mutual Fund / non-offshore markers (e.g., `กองทุนรวม` or `Mutual Fund`) and `0` USD offshore order rows, log at `INFO` (`"Skipped non-US confirmation note"`) and mark its `Message-ID` in `processed_emails` so it is skipped at header phase on future runs.
 
 ### Critical PDF Extraction Rule
 - **Use `pdfplumber` for text extraction — DO NOT use `pypdf` for text extraction.** Dime! PDFs use custom font encodings where `pypdf` inserts spaces between every character (`0 1 3 1 5 6`). `pdfplumber` extracts clean tokens (`013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05`).
@@ -167,7 +168,9 @@ CREATE TABLE IF NOT EXISTS holdings (
 - `Last Synced` (date)
 - `Trade Logs` (relation → `Dime Trade Logs`)
 
-> **Asset Type Guard:** `sync_prices.py` MUST ONLY fetch prices and patch rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`. Never touch `Mutual Fund`, `DR`, `Gold`, `Crypto`, or `Cash`. However, when computing portfolio totals (`total_value_usd`, `total_value_thb`, `total_cost_usd`, `active_count`) for `Dime KPI Cards` and `Dime Portfolio History`, both `sync_prices.py` and `sync_history.py` MUST also include existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-US rows so KPI totals and daily snapshots match the full Notion dashboard.
+> **Asset Type Guard:** `sync_prices.py` MUST ONLY fetch prices and patch rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF", "Gold"}` (mapping `Gold` rows such as `MTS-GOLD` to `GC=F` in the single `yf.download` batch, pricing `Value ($) = Current Shares * GC=F` and `Value (฿) = Value ($) * USDTHB=X`). Never patch `Mutual Fund`, `DR`, `Crypto`, or `Cash` in `sync_prices.py` (`Mutual Fund` rows are synced via `sync_monthly.py`). When computing portfolio totals (`total_value_usd`, `total_value_thb`, `total_cost_usd`, `active_count`) for `Dime KPI Cards` and `Dime Portfolio History`, both `sync_prices.py` and `sync_history.py` MUST also include existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-priced rows so KPI totals and daily snapshots match the full Notion dashboard.
+>
+> **Auto-Logo & Metadata on New Tickers:** When `sync_trades.py` creates a brand-new `Dime Investment` page, it performs a one-time `yf.Ticker(yahoo_sym).info` lookup to populate the page external icon (`https://www.google.com/s2/favicons?domain={domain}&sz=128`, omitted gracefully if unavailable), `Asset Name` (`shortName` / `longName`), and `Asset Type` (`Equity ETF` if `quoteType == "ETF"`, else `Individual Stock`).
 
 ### `Dime Trade Logs` (`NOTION_TRADES_DB_ID`)
 - `Name` (title) — e.g. `BUY SCHG · 2026-11-17`
@@ -197,7 +200,7 @@ CREATE TABLE IF NOT EXISTS holdings (
 Update the 4 existing rows matched by `Order` (`1..4`):
 - `Order = 1`: `Metric = "Total Value (USD)"`, `Value = "$9,388.56"`, `Detail = "Cost $9,046.91"`
 - `Order = 2`: `Metric = "Total Value (THB)"`, `Value = "฿316,395"`, `Detail = "FX 33.70 THB/USD"`
-- `Order = 3`: `Metric = "Unrealized P/L"`, `Value = "+$341.65 (+3.78%)"`, `Detail = "25 active holdings"`
+- `Order = 3`: `Metric = "Unrealized P/L"`, `Value = "+$106.79 (+1.18%)"`, `Detail = "+฿3,633 · 23 active holdings"`
 - `Order = 4`: `Metric = "Sync Status"`, `Value = "Live · 16:45 ICT"`, `Detail = "Today +$24.10 (+0.26%)"`
 
 ---
@@ -206,8 +209,8 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
 - **NY Market-Hours Guard:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed or `--force` is set.
-- **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`.
-- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
+- **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`. `Asset Type == "Gold"` rows map to `GC=F` in the single `yf.download` batch.
+- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
 
 ---
 
@@ -216,7 +219,7 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 1. **Milestone 1 — Core Ledger & PDF Parser:** `config.py`, `ledger.py` (SQLite), `dime_parser.py` (`pdfplumber`), + `pytest` unit tests using sample `Order History` text.
 2. **Milestone 2 — Gmail Ingestion & Backfill:** `gmail_client.py` (IMAP + App Password), `sync_trades.py`, `backfill.py` (with `--dry-run`).
 3. **Milestone 3 — Market Data & Notion Sync:** `market_data.py` (`yfinance` + `USDTHB=X`), `notion_sync.py`, `sync_prices.py`, `sync_history.py`.
-4. **Milestone 4 — Monthly Statement Reconciler (Optional):** Parse `Monthly Statement` PDFs to cross-check share counts and update `KKP NDQ100-UH-E` (`Mutual Fund`).
+4. **Milestone 4 — KPI THB, Auto-Logos, Live Gold & Monthly Statement Reconciler:** THB P/L on KPI Card #3, one-time `yfinance` favicon/metadata on new tickers, quiet INFO skip + `processed_emails` marking for non-US confirmation notes, live Gold (`GC=F`) pricing, and `sync_monthly.py` (Page 2 Mutual Fund sync + Pages 5–6 Offshore share reconciler + `IGNORED_TICKERS`).
 
 ---
 
@@ -263,4 +266,16 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - **Full-Portfolio Totals (`src/sync_prices.py` & `src/sync_history.py`):**
   - Kept the strict US Asset Type guard for fetching/patching prices, while aggregating existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-US rows (e.g., `Mutual Fund`, `Gold`, `DR`, `Crypto`, `Cash`) into `Dime KPI Cards` and `Dime Portfolio History` totals (`Closed` rows remain excluded).
 - **Verification:** Expanded `tests/test_market_and_notion.py` with NY market-hours guard (`--force` vs weekend/off-hours), KPI Card #4 change guard, and non-US active aggregation in both KPI Cards & Portfolio History (all 29 `pytest` tests passing locally).
+
+### 2026-11-28 — Milestone 4 (THB KPI, Auto-Logos, Non-US Quiet Skip, Live Gold & Monthly Statement Sync)
+- **KPI Card #3 THB P/L (`src/sync_prices.py`):** Updated `build_kpi_card_specs()` so `Order = 3` (`Unrealized P/L`) displays both USD and THB P/L (`Value = "+$106.79 (+1.18%)"`, `Detail = "+฿3,633 · 23 active holdings"`).
+- **Auto-Logo & Metadata on New Tickers (`src/market_data.py`, `src/notion_sync.py`, `src/sync_trades.py`):** Added `fetch_ticker_metadata()` (`yf.Ticker(yahoo_sym).info`) and `icon` support on `NotionSyncClient.create_page()`. Creating a brand-new `Dime Investment` page now sets Google S2 external favicon (omitted gracefully if unavailable), `Asset Name` (`shortName`/`longName`), and `Asset Type` (`Equity ETF` when `quoteType == "ETF"`, else `Individual Stock`).
+- **Quiet Non-US Confirmation Skip (`src/dime_parser.py`, `src/sync_trades.py`):** Added `is_non_us_confirmation_text()` detecting Thai Mutual Fund / non-offshore markers (`กองทุนรวม`, `Mutual Fund`, etc.). Matched Confirmation Notes with `0` USD order rows and non-US markers now log at `INFO` (`"Skipped non-US confirmation note"`) and mark `processed_emails` so they are skipped at IMAP header phase on future runs.
+- **Live Gold Pricing (`src/market_data.py`, `src/notion_sync.py`, `src/sync_prices.py`, `src/sync_history.py`):** Added `LIVE_PRICED_ASSET_TYPES` (US equities/ETFs + `Gold`) and `symbol_overrides` mapping `Asset Type == "Gold"` (e.g., `MTS-GOLD`, shares in troy oz) to `GC=F` in the single `yf.download` batch (`Value ($) = Current Shares * GC=F`, `Value (฿) = Value ($) * USDTHB=X`).
+- **Monthly Statement Mutual Fund Sync + Share Reconciler (`src/config.py`, `.env.example`, `src/dime_parser.py`, `src/gmail_client.py`, `src/sync_monthly.py`):**
+  - Added `IGNORED_TICKERS` (comma-separated `.env` list) to `Config.ignored_tickers`.
+  - Added Monthly Statement IMAP header-first fetcher (`Monthly Statement` / `สรุปข้อมูลการลงทุน`) and `pdfplumber` page parser (`parse_monthly_statement_pages`) for Page 2 Mutual Funds and Pages 5–6 Offshore US Stock/ETF share counts.
+  - `src/sync_monthly.py` (`--dry-run`, `--pdf`, `--since`, `--db`, `--mailbox`) updates matching Notion Mutual Fund rows (`Current Shares`, `Value (฿)`, `Value ($)`, `P/L %`, `Status = Active`, `Last Synced`) with diff-skip while skipping `IGNORED_TICKERS`, and reconciles Offshore US share counts against SQLite (emitting a `WARNING` for any mismatch `> 1e-4`, e.g., stock splits like `SNDK`).
+- **Verification:** Added unit tests across `tests/test_ledger.py`, `tests/test_parser.py`, `tests/test_gmail_sync.py`, `tests/test_market_and_notion.py`, and new `tests/test_monthly_sync.py` (all 37 `pytest` tests passing locally with zero live Gmail/Notion calls).
+
 

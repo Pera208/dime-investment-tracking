@@ -1,29 +1,33 @@
-"""Sync live US prices, zero-drift valuations, FX P/L, and KPI cards to Notion.
+"""Sync live US stock/ETF & Gold prices, zero-drift valuations, FX P/L, and KPI cards to Notion.
 
 Strict Asset Type Guard (AGENTS.md Section 6):
-- ONLY updates rows in Dime Investment where ``Status == "Active"`` AND
-  ``Asset Type`` is in ``{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}``.
-- Never touches ``Mutual Fund``, ``DR``, ``Gold``, ``Crypto``, ``Cash``, or ``Closed`` rows.
+- ONLY fetches prices and patches rows in Dime Investment where ``Status == "Active"`` AND
+  ``Asset Type`` is in ``{"Individual Stock", "Equity ETF", "Bond / Cash ETF", "Gold"}``.
+- ``Gold`` rows (e.g., ``MTS-GOLD``, where ``Current Shares`` is in troy oz) are mapped to
+  ``GC=F`` in the single ``yf.download`` batch.
+- Never patches ``Mutual Fund``, ``DR``, ``Crypto``, ``Cash``, or ``Closed`` rows
+  (though active non-priced rows are included in KPI totals).
 - Never writes the read-only formula property ``P/L ($)``.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import logging
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 from src.config import Config, load_config
 from src.ledger import HoldingRecord, Ledger
-from src.market_data import MarketSnapshot, fetch_market_data
+from src.market_data import GOLD_TICKER, MarketSnapshot, fetch_market_data
 from src.notion_sync import (
-    US_SYNCABLE_ASSET_TYPES,
+    LIVE_PRICED_ASSET_TYPES,
     NotionHoldingPage,
     NotionSyncClient,
     build_holding_price_properties,
@@ -99,22 +103,58 @@ class PriceSyncResult:
 
 
 def is_eligible_for_price_sync(page: NotionHoldingPage) -> bool:
-    """Return True iff the Notion holding passes the strict US Asset Type & Status guard."""
+    """Return True iff the Notion holding passes the live-priced Asset Type & Status guard."""
     return (
         bool(page.ticker)
         and page.status == "Active"
-        and page.asset_type in US_SYNCABLE_ASSET_TYPES
+        and page.asset_type in LIVE_PRICED_ASSET_TYPES
     )
 
 
+def build_symbol_overrides(pages: Iterable[NotionHoldingPage]) -> dict[str, str]:
+    """Map Notion tickers requiring non-standard Yahoo symbols (e.g., Gold -> GC=F)."""
+    return {
+        page.ticker: GOLD_TICKER
+        for page in pages
+        if page.ticker and page.asset_type == "Gold"
+    }
+
+
+def fetch_snapshot_for_pages(
+    fetch_fn: Callable[..., MarketSnapshot],
+    pages: Sequence[NotionHoldingPage],
+) -> MarketSnapshot:
+    """Invoke ``fetch_fn`` with tickers and ``symbol_overrides`` when supported."""
+    tickers = [p.ticker for p in pages]
+    overrides = build_symbol_overrides(pages)
+    if overrides:
+        try:
+            sig = inspect.signature(fetch_fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is None or "symbol_overrides" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        ):
+            return fetch_fn(tickers, symbol_overrides=overrides)
+    return fetch_fn(tickers)
+
+
 def _format_signed_usd(amount: float) -> str:
-    sign = "+" if amount >= 0 else "-"
-    return f"{sign}${abs(amount):,.2f}"
+    rounded = round(amount, 2)
+    sign = "+" if rounded >= 0 else "-"
+    return f"{sign}${abs(rounded):,.2f}"
+
+
+def _format_signed_thb(amount: float) -> str:
+    rounded = round(amount)
+    sign = "+" if rounded >= 0 else "-"
+    return f"{sign}฿{abs(rounded):,.0f}"
 
 
 def _format_signed_pct(decimal_pct: float) -> str:
-    sign = "+" if decimal_pct >= 0 else "-"
-    return f"{sign}{abs(decimal_pct) * 100:.2f}%"
+    rounded = round(decimal_pct * 100, 2)
+    sign = "+" if rounded >= 0 else "-"
+    return f"{sign}{abs(rounded):.2f}%"
 
 
 def build_kpi_card_specs(
@@ -131,6 +171,7 @@ def build_kpi_card_specs(
     now_ict: datetime,
 ) -> dict[int, tuple[str, str, str]]:
     """Return the 4 KPI Card (Metric, Value, Detail) definitions keyed by Order (1..4)."""
+    total_pl_thb = total_pl_usd * usd_thb
     return {
         1: (
             "Total Value (USD)",
@@ -145,7 +186,7 @@ def build_kpi_card_specs(
         3: (
             "Unrealized P/L",
             f"{_format_signed_usd(total_pl_usd)} ({_format_signed_pct(total_pl_pct)})",
-            f"{active_count} active holdings",
+            f"{_format_signed_thb(total_pl_thb)} · {active_count} active holdings",
         ),
         4: (
             "Sync Status",
@@ -174,15 +215,15 @@ def run_sync_prices(
     force: bool = False,
     db_path: str | Path | None = None,
     notion_client: NotionSyncClient | None = None,
-    market_fetcher: Callable[[Iterable[str]], MarketSnapshot] | None = None,
+    market_fetcher: Callable[..., MarketSnapshot] | None = None,
     now_ict: datetime | None = None,
 ) -> PriceSyncResult:
-    """Fetch live US prices & USD/THB and update eligible Notion holdings + KPI cards.
+    """Fetch live US stock/ETF & Gold prices + USD/THB and update eligible Notion holdings + KPI cards.
 
     Skips cleanly outside NY market hours (Mon–Fri 09:30–16:30 America/New_York)
-    unless ``force=True``. Only fetches/patches US equity/ETF rows, while aggregating
-    existing ``Value ($)``, ``Value (฿)``, and ``Cost ($)`` from all other active
-    non-US holdings into KPI totals.
+    unless ``force=True``. Only fetches/patches US equity/ETF and Gold (``GC=F``) rows,
+    while aggregating existing ``Value ($)``, ``Value (฿)``, and ``Cost ($)`` from all
+    other active non-priced holdings (e.g., Mutual Fund, DR, Crypto, Cash) into KPI totals.
     """
     sync_time = (now_ict or datetime.now(ICT_TZ)).astimezone(ICT_TZ)
     sync_iso = sync_time.isoformat(timespec="seconds")
@@ -233,7 +274,7 @@ def run_sync_prices(
                 if page.status == "Active":
                     non_us_active_pages.append(page)
 
-        snapshot = fetch_fn([p.ticker for p in eligible_pages])
+        snapshot = fetch_snapshot_for_pages(fetch_fn, eligible_pages)
         result = PriceSyncResult(
             dry_run=dry_run,
             usd_thb=snapshot.usd_thb,

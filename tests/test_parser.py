@@ -152,3 +152,71 @@ def test_pdfminer_logger_silenced_to_error() -> None:
 
     assert logging.getLogger("pdfminer").level == logging.ERROR
 
+
+def test_non_us_confirmation_markers_detection() -> None:
+    from src.dime_parser import is_non_us_confirmation_text
+
+    assert is_non_us_confirmation_text("ใบยืนยันการซื้อขายกองทุนรวม KKP NDQ100-UH-E") is True
+    assert is_non_us_confirmation_text("Mutual Fund Confirmation Note\nKKP US500-UH-E") is True
+    assert is_non_us_confirmation_text("Order History\n013156 17/11/2026 BUY SCHG") is False
+
+
+def test_parse_monthly_statement_pages_extracts_mutual_funds_and_offshore_holdings() -> None:
+    from src.dime_parser import parse_monthly_statement_pages
+
+    pages = [
+        # Page 1: Cover summary + FX
+        "KKP Dime! Monthly Statement\nPeriod: Nov 2026\nExchange Rate USD/THB: 33.85\n",
+        # Page 2: Mutual Funds
+        (
+            "Mutual Fund Portfolio (กองทุนรวม)\n"
+            "Fund Name Units Average Cost NAV/Unit Total Return (%) Current Value (THB)\n"
+            "KKP NDQ100-UH-E 1,250.5000 12.0000 14.4000 +20.00% 18,007.20\n"
+            "KKP US500-UH-E 500.0000 15.0000 14.6250 -2.50% 7,312.50\n"
+            "Total Mutual Fund 25,319.70\n"
+        ),
+        # Page 3: Cash / Gold
+        "Gold Portfolio\nMTS-GOLD 0.2500 oz\n",
+        # Page 4: Thai stocks
+        "Thai Equities\nNo holdings\n",
+        # Page 5: Offshore US Stock/ETF holdings (part 1)
+        (
+            "Offshore Securities Portfolio (หลักทรัพย์ต่างประเทศ)\n"
+            "Ticker Units Avg Cost Market Price Market Value\n"
+            "SCHG [ARCX] Schwab US Large-Cap Growth ETF 4.4193257 33.27 35.00 154.68\n"
+            "BRK.B [NYSE] Berkshire Hathaway Inc 2.5000000 450.00 460.00 1,150.00\n"
+        ),
+        # Page 6: Offshore US Stock/ETF holdings (part 2) + Transaction History stop
+        (
+            "SNDK [NASDAQ] Sandisk Corp 10.0000000 50.00 55.00 550.00\n"
+            "Total Offshore Portfolio 1,854.68\n"
+            "Transaction History\n"
+            "FAKE 99.0000 10.00 10.00 990.00\n"
+        ),
+    ]
+
+    parsed = parse_monthly_statement_pages(pages)
+    assert parsed.statement_usd_thb == pytest.approx(33.85)
+
+    assert len(parsed.mutual_funds) == 2
+    mf1, mf2 = parsed.mutual_funds
+    assert mf1.fund_name == "KKP NDQ100-UH-E"
+    assert mf1.units == pytest.approx(1250.5)
+    assert mf1.avg_cost_thb == pytest.approx(12.0)
+    assert mf1.nav_per_unit == pytest.approx(14.4)
+    assert mf1.total_return_pct == pytest.approx(0.20)
+    assert mf1.current_value_thb == pytest.approx(18007.20)
+
+    assert mf2.fund_name == "KKP US500-UH-E"
+    assert mf2.total_return_pct == pytest.approx(-0.025)
+    assert mf2.current_value_thb == pytest.approx(7312.50)
+
+    by_ticker = {h.ticker: h.shares for h in parsed.offshore_holdings}
+    assert by_ticker == {
+        "SCHG": pytest.approx(4.4193257),
+        "BRK.B": pytest.approx(2.5),
+        "SNDK": pytest.approx(10.0),
+    }
+    assert "FAKE" not in by_ticker
+
+

@@ -57,22 +57,30 @@ def test_config_loads_defaults_without_secrets(monkeypatch: pytest.MonkeyPatch, 
         "DIME_PDF_PASSWORD",
         "INCLUDE_FEES_IN_COST",
         "PORTFOLIO_DB_PATH",
+        "IGNORED_TICKERS",
     ):
         monkeypatch.delenv(var, raising=False)
 
     cfg = load_config(load_dotenv_file=False)
     assert cfg.db_path == Path("data/portfolio.db")
     assert cfg.include_fees_in_cost is True
+    assert cfg.ignored_tickers == frozenset()
     assert cfg.notion_token == ""
     assert cfg.gmail_address == ""
     assert cfg.has_notion_credentials() is False
     assert cfg.has_gmail_credentials() is False
 
     env_file = tmp_path / ".env"
-    env_file.write_text("INCLUDE_FEES_IN_COST=false\nPORTFOLIO_DB_PATH=data/custom.db\n", encoding="utf-8")
+    env_file.write_text(
+        "INCLUDE_FEES_IN_COST=false\n"
+        "PORTFOLIO_DB_PATH=data/custom.db\n"
+        "IGNORED_TICKERS=KKP US500-UH-E,  test-fund \n",
+        encoding="utf-8",
+    )
     cfg_from_file = load_config(env_file=env_file, override=True)
     assert cfg_from_file.include_fees_in_cost is False
     assert cfg_from_file.db_path == Path("data/custom.db")
+    assert cfg_from_file.ignored_tickers == frozenset({"KKP US500-UH-E", "TEST-FUND"})
 
 
 def test_buy_partial_sell_and_full_sell_clamps_to_closed() -> None:

@@ -20,6 +20,12 @@ def _parse_bool(raw: str | None, *, default: bool = True) -> bool:
     raise ValueError(f"Invalid boolean value for INCLUDE_FEES_IN_COST: {raw!r}")
 
 
+def _parse_ticker_set(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip().upper() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Config:
     """Application settings loaded from environment variables / .env."""
@@ -34,6 +40,7 @@ class Config:
     gmail_app_password: str = ""
     dime_pdf_password: str = ""
     include_fees_in_cost: bool = True
+    ignored_tickers: frozenset[str] = frozenset()
 
     def has_notion_credentials(self) -> bool:
         return bool(
@@ -79,4 +86,5 @@ def load_config(
         gmail_app_password=os.getenv("GMAIL_APP_PASSWORD", "").strip(),
         dime_pdf_password=os.getenv("DIME_PDF_PASSWORD", "").strip(),
         include_fees_in_cost=_parse_bool(os.getenv("INCLUDE_FEES_IN_COST"), default=True),
+        ignored_tickers=_parse_ticker_set(os.getenv("IGNORED_TICKERS")),
     )

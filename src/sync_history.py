@@ -17,7 +17,7 @@ from src.notion_sync import (
     build_history_snapshot_properties,
     diff_notion_properties,
 )
-from src.sync_prices import ICT_TZ, is_eligible_for_price_sync
+from src.sync_prices import ICT_TZ, fetch_snapshot_for_pages, is_eligible_for_price_sync
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def run_sync_history(
     dry_run: bool = False,
     snapshot_date: str | date | None = None,
     notion_client: NotionSyncClient | None = None,
-    market_fetcher: Callable[[Iterable[str]], MarketSnapshot] | None = None,
+    market_fetcher: Callable[..., MarketSnapshot] | None = None,
 ) -> HistorySyncResult:
     """Compute zero-drift EOD portfolio totals and upsert today's snapshot in Notion."""
     if not config.notion_holdings_db_id or not config.notion_history_db_id:
@@ -75,7 +75,7 @@ def run_sync_history(
         non_us_active_pages = [
             p for p in all_pages if p.status == "Active" and not is_eligible_for_price_sync(p)
         ]
-        snapshot = fetch_fn([p.ticker for p in eligible_pages])
+        snapshot = fetch_snapshot_for_pages(fetch_fn, eligible_pages)
 
         total_value_usd = 0.0
         total_value_thb = 0.0

@@ -1,14 +1,21 @@
-"""Market data fetcher using yfinance for US equities/ETFs and USD/THB FX."""
+"""Market data fetcher using yfinance for US equities/ETFs, Gold (GC=F), and USD/THB FX."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import logging
+import re
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import yfinance as yf
 
+logger = logging.getLogger(__name__)
+
 FX_TICKER = "USDTHB=X"
+GOLD_TICKER = "GC=F"
+_SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 
 
 class MarketDataError(RuntimeError):
@@ -17,10 +24,10 @@ class MarketDataError(RuntimeError):
 
 @dataclass(frozen=True)
 class Quote:
-    """Latest market quote for a single US stock/ETF."""
+    """Latest market quote for a single asset (US stock/ETF or Gold)."""
 
-    ticker: str  # Original Dime! / Notion ticker (e.g., BRK.B)
-    yahoo_ticker: str  # Yahoo Finance normalized ticker (e.g., BRK-B)
+    ticker: str  # Original Dime! / Notion ticker (e.g., BRK.B, MTS-GOLD)
+    yahoo_ticker: str  # Yahoo Finance normalized ticker (e.g., BRK-B, GC=F)
     price_usd: float
     prev_close_usd: float | None
     daily_change_pct: float  # Decimal (e.g., 0.0052 for +0.52%)
@@ -35,9 +42,83 @@ class MarketSnapshot:
     missing_tickers: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class TickerMetadata:
+    """One-time Yahoo Finance metadata for initializing a brand-new Notion holding."""
+
+    ticker: str
+    yahoo_ticker: str
+    asset_name: str | None
+    asset_type: str  # "Equity ETF" | "Individual Stock"
+    favicon_url: str | None
+
+
 def to_yahoo_ticker(ticker: str) -> str:
     """Normalize Dime!/Notion ticker to Yahoo Finance format (e.g. BRK.B -> BRK-B)."""
     return ticker.strip().upper().replace(".", "-")
+
+
+def extract_domain(website: str | None) -> str | None:
+    """Safely extract a normalized hostname (without leading www.) from a website URL."""
+    if not website or not isinstance(website, str):
+        return None
+    raw = website.strip()
+    if not raw:
+        return None
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or "." not in host or not _SAFE_DOMAIN_RE.match(host):
+        return None
+    return host
+
+
+def fetch_ticker_metadata(
+    ticker: str,
+    *,
+    ticker_factory: Callable[[str], Any] | None = None,
+) -> TickerMetadata:
+    """Do a one-time ``yf.Ticker(yahoo_sym).info`` lookup for a newly discovered ticker.
+
+    Extracts:
+    - ``asset_name`` from ``shortName`` / ``longName``
+    - ``asset_type`` (``Equity ETF`` if ``quoteType == "ETF"``, else ``Individual Stock``)
+    - ``favicon_url`` via Google S2 favicons from ``website`` (``None`` if unavailable)
+    """
+    clean = ticker.strip().upper()
+    yahoo_sym = to_yahoo_ticker(clean)
+    factory = ticker_factory or yf.Ticker
+
+    try:
+        info = factory(yahoo_sym).info or {}
+    except Exception as exc:
+        logger.warning("Failed to fetch yfinance metadata for %s (%s): %s", clean, yahoo_sym, exc)
+        info = {}
+
+    if not isinstance(info, Mapping):
+        info = {}
+
+    short_name = str(info.get("shortName") or "").strip()
+    long_name = str(info.get("longName") or "").strip()
+    asset_name = short_name or long_name or None
+
+    quote_type = str(info.get("quoteType") or "").strip().upper()
+    asset_type = "Equity ETF" if quote_type == "ETF" else "Individual Stock"
+
+    domain = extract_domain(info.get("website"))
+    favicon_url = (
+        f"https://www.google.com/s2/favicons?domain={domain}&sz=128" if domain else None
+    )
+
+    return TickerMetadata(
+        ticker=clean,
+        yahoo_ticker=yahoo_sym,
+        asset_name=asset_name,
+        asset_type=asset_type,
+        favicon_url=favicon_url,
+    )
 
 
 def _extract_valid_closes(df: Any, yahoo_symbol: str, *, single_symbol: bool) -> list[float]:
@@ -84,14 +165,18 @@ def _extract_valid_closes(df: Any, yahoo_symbol: str, *, single_symbol: bool) ->
 def fetch_market_data(
     tickers: Iterable[str],
     *,
+    symbol_overrides: Mapping[str, str] | None = None,
     period: str = "5d",
     downloader: Callable[..., Any] | None = None,
 ) -> MarketSnapshot:
-    """Batch-fetch latest prices, previous close (for Daily %), and USDTHB=X via yfinance.
+    """Batch-fetch latest prices, previous close (for Daily %), Gold (GC=F), and USDTHB=X via yfinance.
 
-    Preserves original Notion tickers (e.g., ``BRK.B``) as keys in ``MarketSnapshot.quotes``
-    while querying Yahoo Finance with normalized symbols (``BRK-B``).
+    Preserves original Notion tickers (e.g., ``BRK.B``, ``MTS-GOLD``) as keys in
+    ``MarketSnapshot.quotes`` while querying Yahoo Finance with normalized or overridden
+    symbols (e.g., ``BRK-B``, ``GC=F``) in a single ``yf.download`` batch.
     """
+    overrides = {k.strip().upper(): v.strip() for k, v in (symbol_overrides or {}).items()}
+
     unique_notion_tickers: list[str] = []
     seen: set[str] = set()
     for raw in tickers:
@@ -100,7 +185,9 @@ def fetch_market_data(
             seen.add(clean)
             unique_notion_tickers.append(clean)
 
-    notion_to_yahoo = {t: to_yahoo_ticker(t) for t in unique_notion_tickers}
+    notion_to_yahoo = {
+        t: overrides.get(t) or to_yahoo_ticker(t) for t in unique_notion_tickers
+    }
     yahoo_symbols = list(dict.fromkeys([*notion_to_yahoo.values(), FX_TICKER]))
 
     download_fn = downloader or yf.download

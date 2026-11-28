@@ -1,4 +1,4 @@
-"""PDF decryption and Confirmation Note parser for KKP Dime! Securities.
+"""PDF decryption, Confirmation Note parser, and Monthly Statement parser for KKP Dime!.
 
 Critical extraction rule (see AGENTS.md):
 - Always use ``pdfplumber`` for text extraction (never ``pypdf`` for text).
@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -35,7 +36,18 @@ TX_TYPE_MAP: dict[str, str] = {
     "EXP": "EXP",
 }
 
+NON_US_CONFIRMATION_MARKERS: tuple[str, ...] = (
+    "กองทุนรวม",
+    "mutual fund",
+    "หน่วยลงทุน",
+    "หุ้นไทย",
+    "หลักทรัพย์ไทย",
+    "thai stock",
+)
+
 _NUM = r"[0-9][0-9,]*(?:\.[0-9]+)?"
+_SIGNED_NUM = r"[+-]?[0-9][0-9,]*(?:\.[0-9]+)?"
+_SIGNED_PCT = r"(?:\([0-9][0-9,]*(?:\.[0-9]+)?%?\)|[+-]?[0-9][0-9,]*(?:\.[0-9]+)?%)"
 
 _ORDER_HISTORY_HEADER_RE = re.compile(r"\border\s+history\b", re.IGNORECASE)
 _SUMMARY_STOP_RE = re.compile(
@@ -69,6 +81,108 @@ _LINE2_RE = re.compile(
     rf"(?P<total_thb>{_NUM})$"
 )
 
+# Monthly Statement patterns
+_MF_SECTION_HEADER_RE = re.compile(r"(?:mutual\s+fund|กองทุนรวม)", re.IGNORECASE)
+_MF_SECTION_STOP_RE = re.compile(
+    r"^(?:total\b|subtotal\b|grand\s+total\b|รวม|offshore\b|us\s+stock|หลักทรัพย์ต่างประเทศ|gold\b)",
+    re.IGNORECASE,
+)
+_MF_IGNORED_PREFIXES = (
+    "total",
+    "subtotal",
+    "grand total",
+    "รวม",
+    "fund name",
+    "mutual fund",
+    "summary",
+    "portfolio",
+)
+
+# Primary Page 2 Mutual Fund row:
+# Fund Name | Units | Average Cost | NAV/Unit | Total Return (%) | Current Value (THB)
+_MF_ROW_PRIMARY_RE = re.compile(
+    rf"^(?P<fund_name>[A-Z0-9][A-Za-z0-9\s\-&()./]+?)\s+"
+    rf"(?P<units>{_NUM})\s+"
+    rf"(?P<avg_cost>{_NUM})\s+"
+    rf"(?P<nav>{_NUM})\s+"
+    rf"(?P<ret_pct>{_SIGNED_PCT})\s+"
+    rf"(?P<value_thb>{_NUM})(?:\s*THB)?$",
+    re.IGNORECASE,
+)
+
+# Alternate Page 2 Mutual Fund row where Current Value precedes Return THB + Return (%)
+_MF_ROW_ALT_RE = re.compile(
+    rf"^(?P<fund_name>[A-Z0-9][A-Za-z0-9\s\-&()./]+?)\s+"
+    rf"(?P<units>{_NUM})\s+"
+    rf"(?P<avg_cost>{_NUM})\s+"
+    rf"(?P<nav>{_NUM})\s+"
+    rf"(?P<value_thb>{_NUM})\s+"
+    rf"(?:{_SIGNED_NUM}\s+)?"
+    rf"(?P<ret_pct>{_SIGNED_PCT})$",
+    re.IGNORECASE,
+)
+
+_OFFSHORE_SECTION_HEADER_RE = re.compile(
+    r"(?:offshore\s+(?:securities|stock|equity|portfolio)|us\s+stock|หลักทรัพย์ต่างประเทศ)",
+    re.IGNORECASE,
+)
+_OFFSHORE_SECTION_STOP_RE = re.compile(
+    r"^(?:transaction\s+history\b|order\s+history\b|รายการซื้อขาย|cash\s+movement\b|dividend\s+history\b|total\b|subtotal\b|grand\s+total\b|รวม)",
+    re.IGNORECASE,
+)
+_OFFSHORE_ROW_RE = re.compile(
+    rf"^(?P<ticker>[A-Z][A-Z0-9.\-]{{0,9}})"
+    rf"(?:\s+\[[^\]]+\])?"
+    rf"(?:\s+(?![0-9])[A-Za-z0-9&.,'()/\-\s]+?)?"
+    rf"\s+(?P<shares>{_NUM})"
+    rf"\s+(?:USD\s+)?{_NUM}"
+    rf"\s+(?:USD\s+)?{_NUM}",
+)
+_NON_TICKER_WORDS = frozenset(
+    {
+        "TOTAL",
+        "SUBTOTAL",
+        "GRAND",
+        "USD",
+        "THB",
+        "PAGE",
+        "DATE",
+        "CASH",
+        "UNIT",
+        "UNITS",
+        "TICKER",
+        "SYMBOL",
+        "NAME",
+        "EQUITY",
+        "ETF",
+        "STOCK",
+        "NO",
+        "FX",
+        "NET",
+        "SUMMARY",
+        "OFFSHORE",
+        "PORTFOLIO",
+        "SECURITY",
+        "SECURITIES",
+        "MUTUAL",
+        "FUND",
+        "GOLD",
+        "ACCOUNT",
+        "STATEMENT",
+        "PERIOD",
+        "MARKET",
+        "AVG",
+        "COST",
+        "PRICE",
+        "VALUE",
+    }
+)
+
+_STATEMENT_FX_RE = re.compile(
+    r"(?:USD\s*/\s*THB\s*[:=]?\s*|1\s*USD\s*=\s*|Exchange\s+Rate[^0-9]{0,20})([0-9]{2}\.[0-9]+)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class ParsedTrade:
@@ -91,8 +205,48 @@ class ParsedTrade:
     fx_rate_at_buy: float
 
 
+@dataclass(frozen=True)
+class MutualFundHolding:
+    """A single Mutual Fund holding row extracted from Monthly Statement Page 2."""
+
+    fund_name: str
+    units: float
+    avg_cost_thb: float
+    nav_per_unit: float
+    total_return_pct: float  # Decimal (e.g., 0.18 for +18.00%)
+    current_value_thb: float
+
+
+@dataclass(frozen=True)
+class OffshoreHoldingSnapshot:
+    """An Offshore US Stock/ETF holding share count extracted from Monthly Statement Pages 5–6."""
+
+    ticker: str
+    shares: float
+
+
+@dataclass(frozen=True)
+class ParsedMonthlyStatement:
+    """Parsed contents of a KKP Dime! Monthly Statement PDF."""
+
+    mutual_funds: tuple[MutualFundHolding, ...]
+    offshore_holdings: tuple[OffshoreHoldingSnapshot, ...]
+    statement_usd_thb: float | None = None
+
+
 def _parse_number(raw: str) -> float:
     return float(raw.replace(",", "").strip())
+
+
+def _parse_pct_decimal(raw: str) -> float:
+    cleaned = raw.strip()
+    negative = False
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        negative = True
+        cleaned = cleaned[1:-1].strip()
+    cleaned = cleaned.rstrip("%").replace(",", "").strip()
+    value = float(cleaned) / 100.0
+    return -abs(value) if negative else value
 
 
 def _parse_dime_date(raw: str) -> str:
@@ -100,6 +254,12 @@ def _parse_dime_date(raw: str) -> str:
         return datetime.strptime(raw.strip(), "%d/%m/%Y").strftime("%Y-%m-%d")
     except ValueError as exc:
         raise DimeParseError(f"Invalid settlement date {raw!r}; expected DD/MM/YYYY") from exc
+
+
+def is_non_us_confirmation_text(text: str) -> bool:
+    """Return True if extracted Confirmation Note text matches Thai Mutual Fund / non-US markers."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in NON_US_CONFIRMATION_MARKERS)
 
 
 def _read_pdf_bytes(pdf_source: bytes | bytearray | BinaryIO | str | Path) -> bytes:
@@ -145,22 +305,28 @@ def decrypt_pdf_bytes(pdf_bytes: bytes, password: str | None = None) -> io.Bytes
     return decrypted_stream
 
 
+def extract_pdf_pages(
+    pdf_source: bytes | bytearray | BinaryIO | str | Path,
+    password: str | None = None,
+) -> list[str]:
+    """Decrypt (if needed) and extract per-page text from a PDF using pdfplumber."""
+    raw_bytes = _read_pdf_bytes(pdf_source)
+    pdf_stream = decrypt_pdf_bytes(raw_bytes, password=password)
+
+    pages: list[str] = []
+    with pdfplumber.open(pdf_stream) as pdf:
+        for page in pdf.pages:
+            pages.append(page.extract_text() or "")
+    return pages
+
+
 def extract_pdf_text(
     pdf_source: bytes | bytearray | BinaryIO | str | Path,
     password: str | None = None,
 ) -> str:
     """Decrypt (if needed) and extract full text from a PDF using pdfplumber."""
-    raw_bytes = _read_pdf_bytes(pdf_source)
-    pdf_stream = decrypt_pdf_bytes(raw_bytes, password=password)
-
-    page_texts: list[str] = []
-    with pdfplumber.open(pdf_stream) as pdf:
-        for page in pdf.pages:
-            extracted = page.extract_text()
-            if extracted:
-                page_texts.append(extracted)
-
-    return "\n".join(page_texts)
+    pages = extract_pdf_pages(pdf_source, password=password)
+    return "\n".join(p for p in pages if p)
 
 
 def parse_confirmation_text(text: str) -> list[ParsedTrade]:
@@ -267,3 +433,159 @@ def parse_confirmation_pdf(
     """Extract text with pdfplumber and parse all Confirmation Note trades."""
     text = extract_pdf_text(pdf_source, password=password)
     return parse_confirmation_text(text)
+
+
+# ---------------------------------------------------------------------------
+# Monthly Statement parsing (Page 2 Mutual Funds + Pages 5–6 Offshore Stocks)
+# ---------------------------------------------------------------------------
+
+
+def _parse_mutual_funds_from_text(text: str) -> list[MutualFundHolding]:
+    lines = [line.strip() for line in text.splitlines()]
+    has_header = any(_MF_SECTION_HEADER_RE.search(line) for line in lines)
+    in_section = not has_header
+
+    results: list[MutualFundHolding] = []
+    seen_names: set[str] = set()
+
+    for line in lines:
+        if not line:
+            continue
+
+        if not in_section:
+            if _MF_SECTION_HEADER_RE.search(line):
+                in_section = True
+            continue
+
+        if _MF_SECTION_STOP_RE.match(line):
+            if results:
+                break
+            continue
+
+        match = _MF_ROW_PRIMARY_RE.match(line) or _MF_ROW_ALT_RE.match(line)
+        if not match:
+            continue
+
+        fund_name = " ".join(match.group("fund_name").split()).strip()
+        lowered = fund_name.lower()
+        if any(lowered.startswith(prefix) for prefix in _MF_IGNORED_PREFIXES):
+            continue
+
+        key = fund_name.upper()
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+
+        results.append(
+            MutualFundHolding(
+                fund_name=fund_name,
+                units=_parse_number(match.group("units")),
+                avg_cost_thb=_parse_number(match.group("avg_cost")),
+                nav_per_unit=_parse_number(match.group("nav")),
+                total_return_pct=_parse_pct_decimal(match.group("ret_pct")),
+                current_value_thb=_parse_number(match.group("value_thb")),
+            )
+        )
+
+    return results
+
+
+def _parse_offshore_holdings_from_text(
+    text: str,
+    *,
+    exclude_names: frozenset[str] = frozenset(),
+) -> list[OffshoreHoldingSnapshot]:
+    lines = [line.strip() for line in text.splitlines()]
+    has_header = any(_OFFSHORE_SECTION_HEADER_RE.search(line) for line in lines)
+    in_section = not has_header
+
+    results: list[OffshoreHoldingSnapshot] = []
+    seen_tickers: set[str] = set()
+
+    for line in lines:
+        if not line:
+            continue
+
+        if not in_section:
+            if _OFFSHORE_SECTION_HEADER_RE.search(line):
+                in_section = True
+            continue
+
+        if _OFFSHORE_SECTION_STOP_RE.match(line):
+            if results:
+                break
+            continue
+
+        # Skip lines that look like 2-line Confirmation Note order rows (DD/MM/YYYY)
+        if re.search(r"\b\d{2}/\d{2}/\d{4}\b", line):
+            continue
+
+        match = _OFFSHORE_ROW_RE.match(line)
+        if not match:
+            continue
+
+        ticker = match.group("ticker").strip().upper()
+        if ticker in _NON_TICKER_WORDS or ticker in exclude_names or ticker in seen_tickers:
+            continue
+
+        shares = _parse_number(match.group("shares"))
+        seen_tickers.add(ticker)
+        results.append(OffshoreHoldingSnapshot(ticker=ticker, shares=shares))
+
+    return results
+
+
+def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatement:
+    """Parse Mutual Fund holdings (Page 2) and Offshore US share counts (Pages 5–6)."""
+    full_text = "\n".join(pages)
+
+    fx_match = _STATEMENT_FX_RE.search(full_text)
+    statement_usd_thb = float(fx_match.group(1)) if fx_match else None
+
+    # Mutual Funds: prefer Page 2 (index 1) when multi-page, with fallback across all pages
+    if len(pages) >= 2:
+        mutual_funds = _parse_mutual_funds_from_text(pages[1])
+        if not mutual_funds:
+            mutual_funds = _parse_mutual_funds_from_text(full_text)
+    else:
+        mutual_funds = _parse_mutual_funds_from_text(full_text)
+
+    mf_names = frozenset(mf.fund_name.upper() for mf in mutual_funds)
+
+    # Offshore US Stock/ETF holdings: prefer Pages 5–6 (indices 4..5+) when present
+    if len(pages) >= 5:
+        offshore_text = "\n".join(pages[4:])
+        offshore_holdings = _parse_offshore_holdings_from_text(
+            offshore_text,
+            exclude_names=mf_names,
+        )
+    else:
+        # Single-text or short snippet: require an Offshore section header so MF rows aren't misread
+        if _OFFSHORE_SECTION_HEADER_RE.search(full_text):
+            offshore_holdings = _parse_offshore_holdings_from_text(
+                full_text,
+                exclude_names=mf_names,
+            )
+        else:
+            offshore_holdings = []
+
+    return ParsedMonthlyStatement(
+        mutual_funds=tuple(mutual_funds),
+        offshore_holdings=tuple(offshore_holdings),
+        statement_usd_thb=statement_usd_thb,
+    )
+
+
+def parse_monthly_statement_text(text: str) -> ParsedMonthlyStatement:
+    """Parse a Monthly Statement from joined text (supports form-feed page breaks)."""
+    pages = text.split("\f") if "\f" in text else [text]
+    return parse_monthly_statement_pages(pages)
+
+
+def parse_monthly_statement_pdf(
+    pdf_source: bytes | bytearray | BinaryIO | str | Path,
+    password: str | None = None,
+) -> ParsedMonthlyStatement:
+    """Decrypt (if needed), extract pages with pdfplumber, and parse a Monthly Statement PDF."""
+    pages = extract_pdf_pages(pdf_source, password=password)
+    return parse_monthly_statement_pages(pages)

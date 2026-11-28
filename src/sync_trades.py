@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Sequence
 
+from src import dime_parser
 from src.config import Config, load_config
-from src.dime_parser import DimeParseError, ParsedTrade, parse_confirmation_pdf
+from src.dime_parser import DimeParseError, ParsedTrade
 from src.gmail_client import GmailClient
 from src.ledger import HoldingRecord, Ledger
+from src.market_data import TickerMetadata, fetch_ticker_metadata
 from src.notion_sync import (
     NotionHoldingPage,
     NotionSyncClient,
+    build_external_icon,
     build_holding_basis_properties,
     build_trade_log_properties,
     diff_notion_properties,
@@ -45,6 +49,7 @@ class SyncResult:
     emails_matched: int = 0
     emails_skipped: int = 0
     emails_processed: int = 0
+    non_us_emails_skipped: int = 0
     pdfs_parsed: int = 0
     new_trades: list[ParsedTrade] = field(default_factory=list)
     duplicate_trades: int = 0
@@ -72,10 +77,13 @@ def sync_ledger_to_notion(
     notion: NotionSyncClient,
     *,
     dry_run: bool = False,
+    metadata_fetcher: Callable[[str], TickerMetadata] | None = None,
 ) -> NotionTradeSyncStats:
     """Sync holdings cost basis and missing trade logs from SQLite to Notion.
 
-    - Auto-creates missing ticker rows in ``Dime Investment``.
+    - Auto-creates missing ticker rows in ``Dime Investment``, doing a one-time
+      ``yfinance`` metadata lookup for page icon (Google S2 favicon), ``Asset Name``,
+      and ``Asset Type`` (``Equity ETF`` vs ``Individual Stock``).
     - Patches ``Current Shares``, ``Avg Price USD``, ``Cost ($)``, and ``Status``
       only when rounded values differ (skipping unchanged rows).
     - Creates missing ``Dime Trade Logs`` rows linked to ``Dime Investment``.
@@ -87,6 +95,7 @@ def sync_ledger_to_notion(
         )
 
     stats = NotionTradeSyncStats(enabled=True)
+    fetch_meta = metadata_fetcher or fetch_ticker_metadata
 
     notion_holdings = notion.fetch_holdings(config.notion_holdings_db_id)
     holdings_by_ticker: dict[str, NotionHoldingPage] = {
@@ -104,12 +113,15 @@ def sync_ledger_to_notion(
             if dry_run:
                 ticker_to_page_id[holding.ticker] = f"dry-run-holding-{holding.ticker}"
             else:
+                meta = fetch_meta(holding.ticker)
                 props = build_holding_basis_properties(
                     holding,
                     include_ticker=True,
-                    default_asset_type="Individual Stock",
+                    default_asset_type=meta.asset_type,
+                    asset_name=meta.asset_name,
                 )
-                created = notion.create_page(config.notion_holdings_db_id, props)
+                icon = build_external_icon(meta.favicon_url) if meta.favicon_url else None
+                created = notion.create_page(config.notion_holdings_db_id, props, icon=icon)
                 page_id = str(created["id"])
                 ticker_to_page_id[holding.ticker] = page_id
                 ledger.set_holding_notion_page_id(holding.ticker, page_id)
@@ -176,6 +188,7 @@ def run_sync_trades(
     sync_notion: bool = False,
     gmail_client: GmailClient | None = None,
     notion_client: NotionSyncClient | None = None,
+    metadata_fetcher: Callable[[str], TickerMetadata] | None = None,
 ) -> SyncResult:
     """Fetch unprocessed Dime! confirmation emails, parse PDFs, and update SQLite (+ optional Notion).
 
@@ -239,13 +252,15 @@ def run_sync_trades(
 
             email_had_error = False
             trades_parsed_in_email = 0
+            saw_non_us_marker = dime_parser.is_non_us_confirmation_text(email_msg.subject)
 
             for attachment in email_msg.attachments:
                 try:
-                    trades = parse_confirmation_pdf(
+                    pdf_text = dime_parser.extract_pdf_text(
                         attachment.data,
                         password=config.dime_pdf_password or None,
                     )
+                    trades = dime_parser.parse_confirmation_text(pdf_text)
                 except DimeParseError as exc:
                     err_msg = (
                         f"Failed to parse {attachment.filename!r} from email "
@@ -255,6 +270,9 @@ def run_sync_trades(
                     result.errors.append(err_msg)
                     email_had_error = True
                     continue
+
+                if dime_parser.is_non_us_confirmation_text(pdf_text):
+                    saw_non_us_marker = True
 
                 result.pdfs_parsed += 1
                 trades_parsed_in_email += len(trades)
@@ -267,13 +285,25 @@ def run_sync_trades(
                         result.duplicate_trades += 1
 
             if trades_parsed_in_email == 0 and not email_had_error:
-                logger.warning(
-                    "Confirmation Note email %s (%r) parsed 0 trades from %d PDF(s); "
-                    "not marking in processed_emails.",
-                    email_msg.message_id,
-                    email_msg.subject,
-                    len(email_msg.attachments),
-                )
+                if saw_non_us_marker:
+                    logger.info(
+                        "Skipped non-US confirmation note %s (%r)",
+                        email_msg.message_id,
+                        email_msg.subject,
+                    )
+                    ledger.mark_email_processed(
+                        email_msg.message_id,
+                        subject=email_msg.subject,
+                    )
+                    result.non_us_emails_skipped += 1
+                else:
+                    logger.warning(
+                        "Confirmation Note email %s (%r) parsed 0 trades from %d PDF(s); "
+                        "not marking in processed_emails.",
+                        email_msg.message_id,
+                        email_msg.subject,
+                        len(email_msg.attachments),
+                    )
             elif not email_had_error:
                 ledger.mark_email_processed(
                     email_msg.message_id,
@@ -304,6 +334,7 @@ def run_sync_trades(
                     config,
                     notion,
                     dry_run=dry_run,
+                    metadata_fetcher=metadata_fetcher,
                 )
 
     return result

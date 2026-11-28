@@ -30,6 +30,7 @@ DEFAULT_MAX_RETRIES = 5
 DEFAULT_BASE_BACKOFF_SECONDS = 0.5
 
 US_SYNCABLE_ASSET_TYPES = frozenset({"Individual Stock", "Equity ETF", "Bond / Cash ETF"})
+LIVE_PRICED_ASSET_TYPES = US_SYNCABLE_ASSET_TYPES | frozenset({"Gold"})
 READ_ONLY_HOLDING_PROPERTIES = frozenset({"P/L ($)"})
 
 DEFAULT_ROUNDING_DECIMALS: dict[str, int] = {
@@ -89,6 +90,10 @@ def prop_date(iso_str: str) -> dict[str, Any]:
 
 def prop_relation(page_ids: list[str]) -> dict[str, Any]:
     return {"relation": [{"id": pid} for pid in page_ids]}
+
+
+def build_external_icon(url: str) -> dict[str, Any]:
+    return {"type": "external", "external": {"url": url}}
 
 
 def extract_property_value(prop: Mapping[str, Any] | None) -> Any:
@@ -262,6 +267,7 @@ def build_holding_basis_properties(
     *,
     include_ticker: bool = False,
     default_asset_type: str | None = None,
+    asset_name: str | None = None,
 ) -> dict[str, Any]:
     """Build Dime Investment properties for cost-basis/share updates (never P/L ($))."""
     props: dict[str, Any] = {
@@ -275,7 +281,29 @@ def build_holding_basis_properties(
         asset_type = holding.asset_type or default_asset_type
         if asset_type:
             props["Asset Type"] = prop_select(asset_type)
+        if asset_name:
+            props["Asset Name"] = prop_rich_text(asset_name)
     return props
+
+
+def build_mutual_fund_properties(
+    *,
+    current_shares: float,
+    value_thb: float,
+    value_usd: float,
+    pl_pct: float,
+    last_synced_iso: str,
+    status: str = "Active",
+) -> dict[str, Any]:
+    """Build Dime Investment properties for Monthly Statement Mutual Fund updates."""
+    return {
+        "Current Shares": prop_number(current_shares, decimals=7),
+        "Value (฿)": prop_number(value_thb, decimals=2),
+        "Value ($)": prop_number(value_usd, decimals=2),
+        "P/L %": prop_number(pl_pct, decimals=6),
+        "Status": prop_select(status),
+        "Last Synced": prop_date(last_synced_iso),
+    }
 
 
 def build_holding_price_properties(
@@ -531,17 +559,22 @@ class NotionSyncClient:
         self,
         database_id: str,
         properties: Mapping[str, Any],
+        *,
+        icon: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_props = {
             k: v for k, v in properties.items() if k not in READ_ONLY_HOLDING_PROPERTIES
         }
+        body: dict[str, Any] = {
+            "parent": {"database_id": database_id},
+            "properties": clean_props,
+        }
+        if icon is not None:
+            body["icon"] = dict(icon)
         return self._request(
             "POST",
             "/pages",
-            json_body={
-                "parent": {"database_id": database_id},
-                "properties": clean_props,
-            },
+            json_body=body,
             is_write=True,
         )
 

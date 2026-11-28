@@ -1,9 +1,9 @@
-"""Gmail IMAP client for fetching KKP Dime! Confirmation Note emails and PDFs.
+"""Gmail IMAP client for fetching KKP Dime! Confirmation Note and Monthly Statement PDFs.
 
 Uses a two-phase IMAP fetch to minimize bandwidth:
 1. Fetch headers only via ``BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]``.
-2. Filter by Confirmation Note subject + optional ``skip_message_ids`` check.
-3. Download full ``(RFC822)`` payloads ONLY for unprocessed Confirmation Notes.
+2. Filter by subject + optional ``skip_message_ids`` check.
+3. Download full ``(RFC822)`` payloads ONLY for matching unprocessed emails.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ GMAIL_IMAP_HOST = "imap.gmail.com"
 GMAIL_IMAP_PORT = 993
 DIME_SENDER = "no-reply@dime.co.th"
 CONFIRMATION_SUBJECT_KEYWORDS = ("confirmation note", "ใบยืนยันการซื้อขาย")
+MONTHLY_STATEMENT_SUBJECT_KEYWORDS = ("monthly statement", "สรุปข้อมูลการลงทุน")
 HEADER_FETCH_QUERY = "(BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)])"
 
 _IMAP_MONTHS = (
@@ -49,12 +50,15 @@ class PdfAttachment:
 
 @dataclass(frozen=True)
 class ConfirmationEmail:
-    """Decoded Dime! Confirmation Note email with extracted PDF attachments."""
+    """Decoded Dime! email (Confirmation Note or Monthly Statement) with PDF attachments."""
 
     message_id: str
     subject: str
     date: str | None
     attachments: tuple[PdfAttachment, ...]
+
+
+DimeEmail = ConfirmationEmail
 
 
 def format_imap_since(since: str | date) -> str:
@@ -87,6 +91,12 @@ def is_confirmation_subject(subject: str) -> bool:
     return any(keyword in lowered for keyword in CONFIRMATION_SUBJECT_KEYWORDS)
 
 
+def is_monthly_statement_subject(subject: str) -> bool:
+    """Return True if decoded subject matches Dime! Monthly Statement filters."""
+    lowered = subject.lower()
+    return any(keyword in lowered for keyword in MONTHLY_STATEMENT_SUBJECT_KEYWORDS)
+
+
 def _extract_fetch_bytes(msg_data: list[object] | None) -> bytes | None:
     if not msg_data:
         return None
@@ -107,15 +117,14 @@ def _should_skip_message(
     return message_id in skip_message_ids
 
 
-def parse_confirmation_email(raw_bytes: bytes) -> ConfirmationEmail | None:
-    """Parse raw RFC822 email bytes into a ConfirmationEmail if subject matches.
-
-    Returns None when the decoded subject is not a Confirmation Note
-    (for example, Monthly Statements or OTP notifications from Dime!).
-    """
+def _parse_dime_email(
+    raw_bytes: bytes,
+    *,
+    subject_predicate: Callable[[str], bool],
+) -> ConfirmationEmail | None:
     msg = email.message_from_bytes(raw_bytes)
     subject = decode_mime_header(msg.get("Subject"))
-    if not is_confirmation_subject(subject):
+    if not subject_predicate(subject):
         return None
 
     raw_message_id = decode_mime_header(msg.get("Message-ID"))
@@ -161,8 +170,18 @@ def parse_confirmation_email(raw_bytes: bytes) -> ConfirmationEmail | None:
     )
 
 
+def parse_confirmation_email(raw_bytes: bytes) -> ConfirmationEmail | None:
+    """Parse raw RFC822 email bytes into a ConfirmationEmail if subject matches."""
+    return _parse_dime_email(raw_bytes, subject_predicate=is_confirmation_subject)
+
+
+def parse_monthly_statement_email(raw_bytes: bytes) -> ConfirmationEmail | None:
+    """Parse raw RFC822 email bytes into a DimeEmail if subject matches Monthly Statement."""
+    return _parse_dime_email(raw_bytes, subject_predicate=is_monthly_statement_subject)
+
+
 class GmailClient:
-    """Read-only Gmail IMAP client for fetching Dime! Confirmation Note PDFs."""
+    """Read-only Gmail IMAP client for fetching Dime! Confirmation Note and Statement PDFs."""
 
     def __init__(
         self,
@@ -204,20 +223,16 @@ class GmailClient:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
-    def iter_confirmation_emails(
+    def _iter_matching_emails(
         self,
         *,
+        subject_predicate: Callable[[str], bool],
         since: str | date | None = None,
         mailbox: str = "INBOX",
         sender: str = DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
     ) -> Iterator[ConfirmationEmail]:
-        """Yield unprocessed Dime! Confirmation Note emails in mailbox order.
-
-        Fetches headers first via ``BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)]``
-        and only downloads full ``(RFC822)`` bodies for matching, unskipped emails.
-        """
         if self._conn is None:
             self.connect()
         assert self._conn is not None
@@ -249,7 +264,7 @@ class GmailClient:
 
             header_msg = email.message_from_bytes(raw_headers)
             subject = decode_mime_header(header_msg.get("Subject"))
-            if not is_confirmation_subject(subject):
+            if not subject_predicate(subject):
                 continue
 
             header_message_id = decode_mime_header(header_msg.get("Message-ID"))
@@ -258,7 +273,7 @@ class GmailClient:
                     on_skipped(header_message_id, subject)
                 continue
 
-            # Phase 2: Full RFC822 download only for unprocessed Confirmation Notes
+            # Phase 2: Full RFC822 download only for matching unprocessed emails
             fetch_status, msg_data = self._conn.fetch(msg_num, "(RFC822)")
             if fetch_status != "OK":
                 continue
@@ -267,7 +282,7 @@ class GmailClient:
             if raw_email is None:
                 continue
 
-            parsed = parse_confirmation_email(raw_email)
+            parsed = _parse_dime_email(raw_email, subject_predicate=subject_predicate)
             if parsed is None:
                 continue
 
@@ -277,6 +292,25 @@ class GmailClient:
                 continue
 
             yield parsed
+
+    def iter_confirmation_emails(
+        self,
+        *,
+        since: str | date | None = None,
+        mailbox: str = "INBOX",
+        sender: str = DIME_SENDER,
+        skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
+        on_skipped: Callable[[str, str], None] | None = None,
+    ) -> Iterator[ConfirmationEmail]:
+        """Yield unprocessed Dime! Confirmation Note emails in mailbox order."""
+        return self._iter_matching_emails(
+            subject_predicate=is_confirmation_subject,
+            since=since,
+            mailbox=mailbox,
+            sender=sender,
+            skip_message_ids=skip_message_ids,
+            on_skipped=on_skipped,
+        )
 
     def fetch_confirmation_emails(
         self,
@@ -301,6 +335,52 @@ class GmailClient:
             on_skipped=on_skipped,
         ):
             results.append(confirmation)
+            if limit is not None and len(results) >= limit:
+                break
+        return results
+
+    def iter_monthly_statement_emails(
+        self,
+        *,
+        since: str | date | None = None,
+        mailbox: str = "INBOX",
+        sender: str = DIME_SENDER,
+        skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
+        on_skipped: Callable[[str, str], None] | None = None,
+    ) -> Iterator[ConfirmationEmail]:
+        """Yield unprocessed Dime! Monthly Statement emails in mailbox order."""
+        return self._iter_matching_emails(
+            subject_predicate=is_monthly_statement_subject,
+            since=since,
+            mailbox=mailbox,
+            sender=sender,
+            skip_message_ids=skip_message_ids,
+            on_skipped=on_skipped,
+        )
+
+    def fetch_monthly_statement_emails(
+        self,
+        *,
+        since: str | date | None = None,
+        limit: int | None = None,
+        mailbox: str = "INBOX",
+        sender: str = DIME_SENDER,
+        skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
+        on_skipped: Callable[[str, str], None] | None = None,
+    ) -> list[ConfirmationEmail]:
+        """Return up to ``limit`` matching unprocessed Monthly Statement emails."""
+        if limit is not None and limit < 1:
+            raise ValueError("--limit must be a positive integer.")
+
+        results: list[ConfirmationEmail] = []
+        for stmt in self.iter_monthly_statement_emails(
+            since=since,
+            mailbox=mailbox,
+            sender=sender,
+            skip_message_ids=skip_message_ids,
+            on_skipped=on_skipped,
+        ):
+            results.append(stmt)
             if limit is not None and len(results) >= limit:
                 break
         return results

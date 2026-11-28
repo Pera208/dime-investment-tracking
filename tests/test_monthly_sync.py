@@ -1,0 +1,379 @@
+"""Unit tests for Milestone 4: src/sync_monthly.py (Monthly Statement Mutual Funds + US Share Reconciler)."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from src.config import Config
+from src.gmail_client import GmailClient
+from src.ledger import Ledger, TradeRecord
+from src.notion_sync import NotionSyncClient
+from src.sync_monthly import format_monthly_summary, run_sync_monthly
+from src.sync_prices import ICT_TZ
+
+
+SAMPLE_STATEMENT_PAGES = [
+    # Page 1: Summary + statement FX
+    "KKP Dime! Monthly Statement\nPeriod: Nov 2026\nUSD/THB: 33.75\n",
+    # Page 2: Mutual Funds (KKP NDQ100-UH-E synced, KKP US500-UH-E ignored via IGNORED_TICKERS)
+    (
+        "Mutual Fund Portfolio (กองทุนรวม)\n"
+        "Fund Name Units Average Cost NAV/Unit Total Return (%) Current Value (THB)\n"
+        "KKP NDQ100-UH-E 1,000.0000 15.0000 17.7000 +18.00% 17,700.00\n"
+        "KKP US500-UH-E 250.0000 12.0000 13.2000 +10.00% 3,300.00\n"
+        "Total Mutual Fund 21,000.00\n"
+    ),
+    # Page 3: Gold
+    "Gold Portfolio\nMTS-GOLD 0.1000\n",
+    # Page 4: Thai Stocks
+    "Thai Equities\n",
+    # Page 5: Offshore US Stock/ETF share counts (SCHG matches SQLite; SNDK split mismatch!)
+    (
+        "Offshore Securities Portfolio (หลักทรัพย์ต่างประเทศ)\n"
+        "Ticker Units Avg Cost Market Price Market Value\n"
+        "SCHG [ARCX] Schwab US Large-Cap Growth ETF 4.4193257 33.27 35.00 154.68\n"
+        "SNDK [NASDAQ] Sandisk Corp 10.0000000 50.00 55.00 550.00\n"
+    ),
+    # Page 6: End of Offshore section
+    "Total Offshore Portfolio 704.68\n",
+]
+
+
+def _build_raw_email(
+    *,
+    message_id: str,
+    subject: str,
+    attachments: list[tuple[str, bytes, str]],
+) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "no-reply@dime.co.th"
+    msg["To"] = "investor@gmail.com"
+    msg["Message-ID"] = message_id
+    msg["Date"] = "Sat, 28 Nov 2026 08:00:00 +0700"
+    msg["Subject"] = subject
+    msg.set_content("Attached is your Dime! Monthly Statement.")
+    for filename, payload, mime in attachments:
+        maintype, subtype = mime.split("/", 1)
+        msg.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)
+    return msg.as_bytes()
+
+
+class FakeIMAP4SSL:
+    def __init__(self, messages: list[bytes]) -> None:
+        self._messages = {str(idx + 1).encode("ascii"): raw for idx, raw in enumerate(messages)}
+        self.fetch_calls: list[tuple[bytes, str]] = []
+
+    def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+        return ("OK", [b"Logged in"])
+
+    def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
+        return ("OK", [str(len(self._messages)).encode("ascii")])
+
+    def search(self, charset: str | None, *criteria: str) -> tuple[str, list[bytes]]:
+        return ("OK", [b" ".join(self._messages.keys())])
+
+    def fetch(self, msg_num: bytes, message_parts: str) -> tuple[str, list[Any]]:
+        self.fetch_calls.append((msg_num, message_parts))
+        raw = self._messages[msg_num]
+        if "HEADER.FIELDS" in message_parts:
+            header_block = raw.split(b"\r\n\r\n", 1)[0]
+            if header_block == raw:
+                header_block = raw.split(b"\n\n", 1)[0]
+            return ("OK", [(b"%s (BODY[HEADER.FIELDS] {%d})" % (msg_num, len(header_block)), header_block), b")"])
+        return ("OK", [(b"%s (RFC822 {%d})" % (msg_num, len(raw)), raw), b")"])
+
+    def logout(self) -> tuple[str, list[bytes]]:
+        return ("BYE", [b"Bye"])
+
+
+def _notion_mf_page(
+    *,
+    page_id: str,
+    ticker: str,
+    shares: float,
+    value_thb: float,
+    value_usd: float,
+    pl_pct: float,
+    status: str = "Active",
+    last_synced: str = "2026-10-31T08:00:00+07:00",
+) -> dict[str, Any]:
+    return {
+        "id": page_id,
+        "properties": {
+            "Ticker": {"type": "title", "title": [{"plain_text": ticker}]},
+            "Asset Type": {"type": "select", "select": {"name": "Mutual Fund"}},
+            "Status": {"type": "select", "select": {"name": status}},
+            "Current Shares": {"type": "number", "number": shares},
+            "Value (฿)": {"type": "number", "number": value_thb},
+            "Value ($)": {"type": "number", "number": value_usd},
+            "P/L %": {"type": "number", "number": pl_pct},
+            "Last Synced": {"type": "date", "date": {"start": last_synced}},
+        },
+    }
+
+
+def _seed_sqlite(db_path: Path) -> None:
+    with Ledger(db_path, include_fees_in_cost=True) as ledger:
+        # SCHG matches statement exactly (4.4193257)
+        ledger.record_trade(
+            TradeRecord(
+                order_id="013156",
+                ticker="SCHG",
+                trade_date="2026-11-17",
+                trade_type="BUY",
+                shares=4.4193257,
+                price_usd=33.22,
+                gross_usd=146.81,
+                fee_usd=0.24,
+                total_usd=147.05,
+                gross_thb=4952.24,
+                total_thb=4960.33,
+                fee_thb=8.10,
+                fx_rate_at_buy=4960.33 / 147.05,
+            )
+        )
+        # SNDK has 5.0 shares in SQLite vs 10.0 on Statement (2-for-1 split!)
+        ledger.record_trade(
+            TradeRecord(
+                order_id="013200",
+                ticker="SNDK",
+                trade_date="2026-10-01",
+                trade_type="BUY",
+                shares=5.0,
+                price_usd=100.0,
+                gross_usd=500.0,
+                fee_usd=0.0,
+                total_usd=500.0,
+                gross_thb=17000.0,
+                total_thb=17000.0,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+
+
+def test_sync_monthly_updates_mutual_fund_skips_ignored_reconciles_shares_and_respects_dry_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_file = tmp_path / "portfolio.db"
+    _seed_sqlite(db_file)
+
+    cfg = Config(
+        db_path=db_file,
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        gmail_address="user@gmail.com",
+        gmail_app_password="app-pass",
+        include_fees_in_cost=True,
+        ignored_tickers=frozenset({"KKP US500-UH-E"}),
+    )
+
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_pages",
+        lambda pdf_source, password=None: list(SAMPLE_STATEMENT_PAGES),
+    )
+
+    raw_emails = [
+        _build_raw_email(
+            message_id="<msg-confirm-ignored@dime.co.th>",
+            subject="KKP Dime! Confirmation Note - 20/11/2026",
+            attachments=[("confirm.pdf", b"CONFIRM", "application/pdf")],
+        ),
+        _build_raw_email(
+            message_id="<msg-monthly-nov@dime.co.th>",
+            subject="[Dime!] สรุปข้อมูลการลงทุนประจำเดือน พ.ย. 2026 | Monthly Statement",
+            attachments=[("Dimemonth.pdf", b"MONTHLY_PDF", "application/pdf")],
+        ),
+    ]
+
+    holdings_pages = [
+        _notion_mf_page(
+            page_id="pg-ndq100",
+            ticker="KKP NDQ100-UH-E",
+            shares=900.0,
+            value_thb=15000.0,
+            value_usd=440.0,
+            pl_pct=0.10,
+        ),
+        _notion_mf_page(
+            page_id="pg-us500",
+            ticker="KKP US500-UH-E",
+            shares=250.0,
+            value_thb=3000.0,
+            value_usd=88.0,
+            pl_pct=0.05,
+        ),
+    ]
+
+    recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.method == "PATCH":
+            body = json.loads(request.content.decode("utf-8"))
+            recorded_writes.append((request.method, request.url.path, body))
+            return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    fixed_now = datetime(2026, 11, 28, 9, 0, 0, tzinfo=ICT_TZ)
+
+    # 1. Dry-run: ZERO Notion writes and ZERO SQLite processed_emails writes, but warnings still logged
+    fake_imap_dry = FakeIMAP4SSL(raw_emails)
+    http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_dry) as gmail,
+        NotionSyncClient("ntn_test", client=http_dry, sleep_fn=lambda _: None) as notion,
+        caplog.at_level(logging.WARNING, logger="src.sync_monthly"),
+    ):
+        dry_res = run_sync_monthly(
+            cfg,
+            dry_run=True,
+            gmail_client=gmail,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=fixed_now,
+        )
+
+    assert recorded_writes == []
+    assert dry_res.funds_updated == 1
+    assert dry_res.funds_ignored == 1
+    assert dry_res.offshore_checked == 2
+    assert len(dry_res.discrepancies) == 1
+    assert dry_res.discrepancies[0].ticker == "SNDK"
+    assert dry_res.discrepancies[0].statement_shares == pytest.approx(10.0)
+    assert dry_res.discrepancies[0].sqlite_shares == pytest.approx(5.0)
+    assert any("SNDK" in rec.message and "10.0000000" in rec.message for rec in caplog.records)
+    assert not any("SCHG" in rec.message for rec in caplog.records)
+
+    with Ledger(db_file) as ledger:
+        assert ledger.is_email_processed("<msg-monthly-nov@dime.co.th>") is False
+
+    # 2. Live run: patches ONLY KKP NDQ100-UH-E (never ignored KKP US500-UH-E) and marks email processed
+    fake_imap_live = FakeIMAP4SSL(raw_emails)
+    http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_live) as gmail,
+        NotionSyncClient("ntn_test", client=http_live, sleep_fn=lambda _: None) as notion,
+    ):
+        live_res = run_sync_monthly(
+            cfg,
+            dry_run=False,
+            gmail_client=gmail,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=fixed_now,
+        )
+
+    assert len(recorded_writes) == 1
+    method, path, body = recorded_writes[0]
+    assert method == "PATCH"
+    assert path == "/v1/pages/pg-ndq100"
+    props = body["properties"]
+    assert props["Current Shares"]["number"] == pytest.approx(1000.0)
+    assert props["Value (฿)"]["number"] == pytest.approx(17700.0)
+    assert props["Value ($)"]["number"] == pytest.approx(round(17700.0 / 34.0, 2))
+    assert props["P/L %"]["number"] == pytest.approx(0.18)
+    assert props["Last Synced"]["date"]["start"] == "2026-11-28T09:00:00+07:00"
+    assert "P/L ($)" not in props
+    assert live_res.funds_updated == 1
+    assert live_res.funds_ignored == 1
+
+    with Ledger(db_file) as ledger:
+        assert ledger.is_email_processed("<msg-monthly-nov@dime.co.th>") is True
+
+    # 3. Second live run skips the already-processed Monthly Statement at header phase (0 RFC822 fetches)
+    recorded_writes.clear()
+    fake_imap_again = FakeIMAP4SSL(raw_emails)
+    http_again = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: fake_imap_again) as gmail,
+        NotionSyncClient("ntn_test", client=http_again, sleep_fn=lambda _: None) as notion,
+    ):
+        res_again = run_sync_monthly(
+            cfg,
+            dry_run=False,
+            gmail_client=gmail,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=fixed_now,
+        )
+
+    assert res_again.emails_skipped == 1
+    assert res_again.emails_processed == 0
+    assert recorded_writes == []
+    assert all(parts != "(RFC822)" for _, parts in fake_imap_again.fetch_calls)
+
+    summary_text = format_monthly_summary(live_res)
+    assert "KKP NDQ100-UH-E" in summary_text
+    assert "SNDK" in summary_text
+
+
+def test_sync_monthly_local_pdf_diff_skips_unchanged_and_falls_back_to_statement_fx(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "portfolio.db"
+    _seed_sqlite(db_file)
+    dummy_pdf = tmp_path / "Dimemonth.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4 dummy")
+
+    cfg = Config(
+        db_path=db_file,
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        ignored_tickers=frozenset({"KKP US500-UH-E"}),
+    )
+
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_pages",
+        lambda pdf_source, password=None: list(SAMPLE_STATEMENT_PAGES),
+    )
+
+    # Already matches statement FX 33.75 -> 17700 / 33.75 = 524.4444 -> 524.44 -> MUST DIFF-SKIP
+    holdings_pages = [
+        _notion_mf_page(
+            page_id="pg-ndq100",
+            ticker="KKP NDQ100-UH-E",
+            shares=1000.0,
+            value_thb=17700.0,
+            value_usd=round(17700.0 / 33.75, 2),
+            pl_pct=0.18,
+            status="Active",
+        )
+    ]
+    writes: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        writes.append(request.url.path)
+        return httpx.Response(200, json={"id": "pg-ndq100"})
+
+    def _failing_fx() -> float:
+        raise RuntimeError("offline")
+
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_monthly(
+            cfg,
+            dry_run=False,
+            pdf_path=dummy_pdf,
+            notion_client=notion,
+            fx_fetcher=_failing_fx,
+        )
+
+    assert res.usd_thb == pytest.approx(33.75)
+    assert res.funds_updated == 0
+    assert res.funds_unchanged == 1
+    assert writes == []

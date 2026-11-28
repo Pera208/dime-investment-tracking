@@ -13,7 +13,14 @@ import pytest
 
 from src.config import Config
 from src.ledger import Ledger, TradeRecord
-from src.market_data import MarketSnapshot, Quote, fetch_market_data, to_yahoo_ticker
+from src.market_data import (
+    MarketSnapshot,
+    Quote,
+    TickerMetadata,
+    fetch_market_data,
+    fetch_ticker_metadata,
+    to_yahoo_ticker,
+)
 from src.notion_sync import (
     NotionSyncClient,
     diff_notion_properties,
@@ -138,6 +145,90 @@ def test_market_data_normalizes_brk_dot_b_and_computes_daily_pct() -> None:
     schg = snapshot.quotes["SCHG"]
     assert schg.price_usd == pytest.approx(33.60)
     assert schg.daily_change_pct == pytest.approx(0.05)
+
+
+def test_market_data_maps_gold_override_to_gcf_in_single_batch() -> None:
+    batch_calls: list[list[str]] = []
+
+    def _fake_download(**kwargs: Any) -> pd.DataFrame:
+        batch_calls.append(list(kwargs["tickers"]))
+        columns = pd.MultiIndex.from_tuples(
+            [
+                ("SCHG", "Close"),
+                ("GC=F", "Close"),
+                ("USDTHB=X", "Close"),
+            ]
+        )
+        return pd.DataFrame(
+            [
+                [34.00, 2650.00, 33.50],
+                [35.00, 2700.00, 33.70],
+            ],
+            columns=columns,
+        )
+
+    snapshot = fetch_market_data(
+        ["SCHG", "MTS-GOLD"],
+        symbol_overrides={"MTS-GOLD": "GC=F"},
+        downloader=_fake_download,
+    )
+
+    # Single yf.download batch containing SCHG, GC=F, and USDTHB=X
+    assert len(batch_calls) == 1
+    assert set(batch_calls[0]) == {"SCHG", "GC=F", "USDTHB=X"}
+    assert "MTS-GOLD" in snapshot.quotes
+    gold = snapshot.quotes["MTS-GOLD"]
+    assert gold.ticker == "MTS-GOLD"
+    assert gold.yahoo_ticker == "GC=F"
+    assert gold.price_usd == pytest.approx(2700.00)
+    assert gold.daily_change_pct == pytest.approx((2700.00 - 2650.00) / 2650.00)
+
+
+def test_fetch_ticker_metadata_etf_stock_favicon_and_graceful_fallback() -> None:
+    class _FakeTicker:
+        def __init__(self, info: dict[str, Any] | None = None, *, raise_err: bool = False) -> None:
+            self._info = info
+            self._raise_err = raise_err
+
+        @property
+        def info(self) -> dict[str, Any]:
+            if self._raise_err:
+                raise RuntimeError("network error")
+            return self._info or {}
+
+    etf_meta = fetch_ticker_metadata(
+        "SCHG",
+        ticker_factory=lambda sym: _FakeTicker(
+            {
+                "shortName": "Schwab U.S. Large-Cap Growth ETF",
+                "quoteType": "ETF",
+                "website": "https://www.schwabassetmanagement.com/products/schg",
+            }
+        ),
+    )
+    assert etf_meta.asset_name == "Schwab U.S. Large-Cap Growth ETF"
+    assert etf_meta.asset_type == "Equity ETF"
+    assert etf_meta.favicon_url == "https://www.google.com/s2/favicons?domain=schwabassetmanagement.com&sz=128"
+
+    # Stock with longName fallback, BRK.B -> BRK-B normalization, and missing website
+    seen_sym: list[str] = []
+
+    def _stock_factory(sym: str) -> _FakeTicker:
+        seen_sym.append(sym)
+        return _FakeTicker({"longName": "Berkshire Hathaway Inc.", "quoteType": "EQUITY"})
+
+    stock_meta = fetch_ticker_metadata("BRK.B", ticker_factory=_stock_factory)
+    assert seen_sym == ["BRK-B"]
+    assert stock_meta.asset_name == "Berkshire Hathaway Inc."
+    assert stock_meta.asset_type == "Individual Stock"
+    assert stock_meta.favicon_url is None
+
+    # Lookup exception gracefully falls back without raising
+    err_meta = fetch_ticker_metadata("FAIL", ticker_factory=lambda _sym: _FakeTicker(raise_err=True))
+    assert err_meta.asset_name is None
+    assert err_meta.asset_type == "Individual Stock"
+    assert err_meta.favicon_url is None
+
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +396,21 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             pl_pct=0.0,
             daily_pct=0.0,
         ),
-        # Non-US Active rows -> MUST NEVER BE FETCHED OR PATCHED,
+        # Active Gold row -> MUST BE LIVE-PRICED via GC=F in the single batch!
+        _notion_holding_page(
+            page_id="pg-gold",
+            ticker="MTS-GOLD",
+            asset_type="Gold",
+            status="Active",
+            shares=0.1,
+            cost_usd=240.0,
+            current_price=2500.0,
+            value_usd=250.0,
+            value_thb=8425.0,
+            pl_pct=0.041667,
+            daily_pct=0.0,
+        ),
+        # Non-priced Active rows -> MUST NEVER BE FETCHED OR PATCHED,
         # but their existing Value ($), Value (฿), and Cost ($) MUST be included in KPI totals!
         _notion_holding_page(
             page_id="pg-mf",
@@ -324,15 +429,6 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             cost_usd=0.0,
             value_usd=0.0,
             value_thb=0.0,
-        ),
-        _notion_holding_page(
-            page_id="pg-gold",
-            ticker="GOLD",
-            asset_type="Gold",
-            status="Active",
-            cost_usd=180.0,
-            value_usd=200.0,
-            value_thb=6800.0,
         ),
         _notion_holding_page(
             page_id="pg-crypto",
@@ -367,12 +463,13 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     kpi_pages = [
         _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$0.00", "Cost $0.00"),
         _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿0", "FX 0.00 THB/USD"),
-        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$0.00 (+0.00%)", "0 active holdings"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$0.00 (+0.00%)", "+฿0 · 0 active holdings"),
         _notion_kpi_page(4, "kpi-4", "Sync Status", "Offline", "Today +$0.00 (+0.00%)"),
     ]
 
     recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
     fetched_tickers: list[str] = []
+    captured_overrides: dict[str, str] = {}
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
@@ -385,15 +482,22 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    def _fake_market_fetcher(tickers: Any) -> MarketSnapshot:
+    def _fake_market_fetcher(
+        tickers: Any,
+        *,
+        symbol_overrides: dict[str, str] | None = None,
+    ) -> MarketSnapshot:
         fetched_tickers.clear()
         fetched_tickers.extend(list(tickers))
+        captured_overrides.clear()
+        captured_overrides.update(symbol_overrides or {})
         return MarketSnapshot(
             usd_thb=33.70,
             quotes={
                 "SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=(35.0 - 34.0) / 34.0),
                 "BRK.B": Quote("BRK.B", "BRK-B", price_usd=450.0, prev_close_usd=450.0 / 1.02, daily_change_pct=0.02),
                 "SGOV": Quote("SGOV", "SGOV", price_usd=100.5, prev_close_usd=100.4, daily_change_pct=(100.5 - 100.4) / 100.4),
+                "MTS-GOLD": Quote("MTS-GOLD", "GC=F", price_usd=2700.0, prev_close_usd=2650.0, daily_change_pct=(2700.0 - 2650.0) / 2650.0),
             },
         )
 
@@ -412,15 +516,16 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
         )
 
     assert recorded_writes == []
-    assert set(fetched_tickers) == {"SCHG", "BRK.B", "SGOV"}
-    assert dry_res.updated_count == 2  # SCHG and SGOV would update
+    assert set(fetched_tickers) == {"SCHG", "BRK.B", "SGOV", "MTS-GOLD"}
+    assert captured_overrides == {"MTS-GOLD": "GC=F"}
+    assert dry_res.updated_count == 3  # SCHG, SGOV, and MTS-GOLD would update
     assert dry_res.unchanged_count == 1  # BRK.B diff-skipped
-    assert dry_res.non_us_active_count == 5
-    assert dry_res.active_holdings_count == 8  # 3 US active + 5 non-US active (Closed NVDA excluded)
-    assert len(dry_res.skipped_ineligible_tickers) == 6
+    assert dry_res.non_us_active_count == 4
+    assert dry_res.active_holdings_count == 8  # 4 live-priced + 4 non-priced active (Closed NVDA excluded)
+    assert len(dry_res.skipped_ineligible_tickers) == 5
     assert dry_res.kpi_updated_count == 4
 
-    # Now verify LIVE run patches ONLY SCHG, SGOV, and the 4 KPI cards (never BRK.B or non-US/Closed)
+    # Now verify LIVE run patches SCHG, SGOV, MTS-GOLD, and the 4 KPI cards (never BRK.B or non-priced/Closed)
     live_http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
     with NotionSyncClient("ntn_secret", client=live_http, sleep_fn=lambda _: None) as notion:
         live_res = run_sync_prices(
@@ -434,9 +539,16 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     patched_paths = [path for method, path, _ in recorded_writes if method == "PATCH"]
     assert "/v1/pages/pg-schg" in patched_paths
     assert "/v1/pages/pg-sgov" in patched_paths
+    assert "/v1/pages/pg-gold" in patched_paths
     assert "/v1/pages/pg-brkb" not in patched_paths  # diff-skipped!
-    for forbidden in ("pg-mf", "pg-dr", "pg-gold", "pg-crypto", "pg-cash", "pg-closed"):
+    for forbidden in ("pg-mf", "pg-dr", "pg-crypto", "pg-cash", "pg-closed"):
         assert f"/v1/pages/{forbidden}" not in patched_paths
+
+    # Verify Gold live valuation: 0.1 oz * $2,700 = $270.00; $270 * 33.70 = ฿9,099.00
+    gold_patch = next(body["properties"] for _, path, body in recorded_writes if path == "/v1/pages/pg-gold")
+    assert gold_patch["Current Price USD"]["number"] == pytest.approx(2700.0)
+    assert gold_patch["Value ($)"]["number"] == pytest.approx(270.0)
+    assert gold_patch["Value (฿)"]["number"] == pytest.approx(9099.0)
 
     # Verify read-only formula "P/L ($)" was NEVER written in any PATCH payload
     for _, _, body in recorded_writes:
@@ -449,9 +561,10 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     assert schg_pos.stock_pl_thb + schg_pos.fx_pl_thb == pytest.approx(schg_pos.value_thb - 10050.0)
 
     # Full-portfolio KPI totals:
-    # US Value USD = 350 + 900 + 502.50 = 1,752.50; Non-US Active Value USD = 500 + 200 + 100 = 800.00 -> Total $2,552.50
-    # US Cost USD  = 300 + 800 + 500.00 = 1,600.00; Non-US Active Cost USD  = 450 + 180 + 100 = 730.00 -> Cost  $2,330.00
-    # US Value THB = 1,752.50 * 33.70 = 59,059.25;  Non-US Active Value THB = 17,000 + 6,800 + 3,370 = 27,170 -> Total ฿86,229
+    # Live Value USD = 350 + 900 + 502.50 + 270 = 2,022.50; Non-priced Active = 500 + 100 = 600 -> Total $2,622.50
+    # Live Cost USD  = 300 + 800 + 500.00 + 240 = 1,840.00; Non-priced Active = 450 + 100 = 550 -> Cost  $2,390.00
+    # Total P/L USD  = +$232.50 (+9.73%), Total P/L THB = 232.50 * 33.70 = +฿7,835
+    # Total Value THB = 2,022.50 * 33.70 (68,158.25) + 17,000 + 3,370 = 88,528.25 -> ฿88,528
     kpi_patches = {path: body["properties"] for _, path, body in recorded_writes if "/v1/pages/kpi-" in path}
     assert set(kpi_patches.keys()) == {
         "/v1/pages/kpi-1",
@@ -459,11 +572,12 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
         "/v1/pages/kpi-3",
         "/v1/pages/kpi-4",
     }
-    assert kpi_patches["/v1/pages/kpi-1"]["Value"]["rich_text"][0]["text"]["content"] == "$2,552.50"
-    assert kpi_patches["/v1/pages/kpi-1"]["Detail"]["rich_text"][0]["text"]["content"] == "Cost $2,330.00"
-    assert kpi_patches["/v1/pages/kpi-2"]["Value"]["rich_text"][0]["text"]["content"] == "฿86,229"
+    assert kpi_patches["/v1/pages/kpi-1"]["Value"]["rich_text"][0]["text"]["content"] == "$2,622.50"
+    assert kpi_patches["/v1/pages/kpi-1"]["Detail"]["rich_text"][0]["text"]["content"] == "Cost $2,390.00"
+    assert kpi_patches["/v1/pages/kpi-2"]["Value"]["rich_text"][0]["text"]["content"] == "฿88,528"
     assert kpi_patches["/v1/pages/kpi-2"]["Detail"]["rich_text"][0]["text"]["content"] == "FX 33.70 THB/USD"
-    assert kpi_patches["/v1/pages/kpi-3"]["Detail"]["rich_text"][0]["text"]["content"] == "8 active holdings"
+    assert kpi_patches["/v1/pages/kpi-3"]["Value"]["rich_text"][0]["text"]["content"] == "+$232.50 (+9.73%)"
+    assert kpi_patches["/v1/pages/kpi-3"]["Detail"]["rich_text"][0]["text"]["content"] == "+฿7,835 · 8 active holdings"
     assert kpi_patches["/v1/pages/kpi-4"]["Value"]["rich_text"][0]["text"]["content"] == "Live · 22:45 ICT"
 
 
@@ -574,7 +688,7 @@ def test_kpi_card_4_only_updates_when_holding_changed_or_forced(tmp_path: Path) 
     kpi_pages = [
         _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$900.00", "Cost $800.00"),
         _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿30,330", "FX 33.70 THB/USD"),
-        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$100.00 (+12.50%)", "1 active holdings"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$100.00 (+12.50%)", "+฿3,370 · 1 active holdings"),
         # Card #4 has an OLD timestamp ("Live · 21:00 ICT") so it WOULD differ if not guarded!
         _notion_kpi_page(4, "kpi-4", "Sync Status", "Live · 21:00 ICT", "Today +$17.65 (+2.00%)"),
     ]
@@ -669,7 +783,26 @@ def test_sync_ledger_to_notion_creates_missing_holdings_and_trades_and_respects_
             )
         )
 
-        # SCHG already exists in Notion (outdated shares); VOO does NOT exist yet
+        # Also add a brand-new stock without website to verify graceful icon omission
+        ledger.record_trade(
+            TradeRecord(
+                order_id="013158",
+                ticker="NOICON",
+                trade_date="2026-11-19",
+                trade_type="BUY",
+                shares=2.0,
+                price_usd=50.0,
+                gross_usd=100.0,
+                fee_usd=0.0,
+                total_usd=100.0,
+                gross_thb=3400.0,
+                total_thb=3400.0,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+
+        # SCHG already exists in Notion (outdated shares); VOO and NOICON do NOT exist yet
         existing_holdings = [
             _notion_holding_page(
                 page_id="pg-schg",
@@ -684,6 +817,25 @@ def test_sync_ledger_to_notion_creates_missing_holdings_and_trades_and_respects_
         existing_trades: list[dict[str, Any]] = []
         writes: list[tuple[str, str, dict[str, Any]]] = []
         created_seq = {"n": 0}
+        meta_calls: list[str] = []
+
+        def _fake_meta_fetcher(ticker: str) -> TickerMetadata:
+            meta_calls.append(ticker)
+            if ticker == "VOO":
+                return TickerMetadata(
+                    ticker="VOO",
+                    yahoo_ticker="VOO",
+                    asset_name="Vanguard S&P 500 ETF",
+                    asset_type="Equity ETF",
+                    favicon_url="https://www.google.com/s2/favicons?domain=investor.vanguard.com&sz=128",
+                )
+            return TickerMetadata(
+                ticker=ticker,
+                yahoo_ticker=ticker,
+                asset_name="No Icon Corp",
+                asset_type="Individual Stock",
+                favicon_url=None,
+            )
 
         def _handler(request: httpx.Request) -> httpx.Response:
             if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
@@ -697,24 +849,54 @@ def test_sync_ledger_to_notion_creates_missing_holdings_and_trades_and_respects_
                 return httpx.Response(200, json={"id": f"new-page-{created_seq['n']}"})
             raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-        # Dry-run: ZERO Notion writes
+        # Dry-run: ZERO Notion writes and ZERO metadata lookups
         dry_http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
         with NotionSyncClient("ntn_secret", client=dry_http, sleep_fn=lambda _: None) as notion:
-            dry_stats = sync_ledger_to_notion(ledger, cfg, notion, dry_run=True)
+            dry_stats = sync_ledger_to_notion(
+                ledger,
+                cfg,
+                notion,
+                dry_run=True,
+                metadata_fetcher=_fake_meta_fetcher,
+            )
 
         assert writes == []
-        assert dry_stats.holdings_created == 1  # VOO
+        assert meta_calls == []
+        assert dry_stats.holdings_created == 2  # VOO, NOICON
         assert dry_stats.holdings_updated == 1  # SCHG
-        assert dry_stats.trades_created == 2
+        assert dry_stats.trades_created == 3
 
-        # Live run: updates SCHG, auto-creates VOO, creates 2 linked Trade Logs
+        # Live run: updates SCHG, auto-creates VOO & NOICON with metadata + icon, creates 3 linked Trade Logs
         live_http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
         with NotionSyncClient("ntn_secret", client=live_http, sleep_fn=lambda _: None) as notion:
-            live_stats = sync_ledger_to_notion(ledger, cfg, notion, dry_run=False)
+            live_stats = sync_ledger_to_notion(
+                ledger,
+                cfg,
+                notion,
+                dry_run=False,
+                metadata_fetcher=_fake_meta_fetcher,
+            )
 
-        assert live_stats.holdings_created == 1
+        assert live_stats.holdings_created == 2
         assert live_stats.holdings_updated == 1
-        assert live_stats.trades_created == 2
+        assert live_stats.trades_created == 3
+        assert set(meta_calls) == {"VOO", "NOICON"}
+
+        holding_creates = {
+            body["properties"]["Ticker"]["title"][0]["text"]["content"]: body
+            for method, path, body in writes
+            if method == "POST" and path == "/v1/pages" and body["parent"]["database_id"] == "db-holdings"
+        }
+        assert holding_creates["VOO"]["icon"] == {
+            "type": "external",
+            "external": {"url": "https://www.google.com/s2/favicons?domain=investor.vanguard.com&sz=128"},
+        }
+        assert holding_creates["VOO"]["properties"]["Asset Name"]["rich_text"][0]["text"]["content"] == "Vanguard S&P 500 ETF"
+        assert holding_creates["VOO"]["properties"]["Asset Type"]["select"]["name"] == "Equity ETF"
+
+        assert "icon" not in holding_creates["NOICON"]
+        assert holding_creates["NOICON"]["properties"]["Asset Name"]["rich_text"][0]["text"]["content"] == "No Icon Corp"
+        assert holding_creates["NOICON"]["properties"]["Asset Type"]["select"]["name"] == "Individual Stock"
 
         # Verify Trade Log payloads link Investment relation and follow exact property names
         trade_posts = [
@@ -722,11 +904,11 @@ def test_sync_ledger_to_notion_creates_missing_holdings_and_trades_and_respects_
             for method, path, body in writes
             if method == "POST" and path == "/v1/pages" and body["parent"]["database_id"] == "db-trades"
         ]
-        assert len(trade_posts) == 2
+        assert len(trade_posts) == 3
         assert trade_posts[0]["Name"]["title"][0]["text"]["content"] == "BUY SCHG · 2026-11-17"
         assert trade_posts[0]["Investment"]["relation"] == [{"id": "pg-schg"}]
         assert trade_posts[1]["Name"]["title"][0]["text"]["content"] == "BUY VOO · 2026-11-18"
-        assert trade_posts[1]["Investment"]["relation"] == [{"id": "new-page-2"}]
+        assert trade_posts[1]["Investment"]["relation"][0]["id"].startswith("new-page-")
 
 
 # ---------------------------------------------------------------------------
@@ -746,8 +928,8 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             shares=10.0,
             cost_usd=300.0,
         ),
-        # Non-US Mutual Fund & Gold Active rows: NOT fetched from yfinance,
-        # but their existing Value ($), Value (฿), and Cost ($) ARE included in daily snapshot totals!
+        # Non-priced Mutual Fund Active row: NOT fetched from yfinance,
+        # but its existing Value ($), Value (฿), and Cost ($) ARE included in daily snapshot totals!
         _notion_holding_page(
             page_id="pg-mf",
             ticker="KKP NDQ100-UH-E",
@@ -758,15 +940,16 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             value_usd=550.0,
             value_thb=18500.0,
         ),
+        # Active Gold row: live-priced via GC=F in the single batch!
         _notion_holding_page(
             page_id="pg-gold",
-            ticker="GOLD",
+            ticker="MTS-GOLD",
             asset_type="Gold",
             status="Active",
-            shares=1.0,
+            shares=0.1,
             cost_usd=200.0,
-            value_usd=250.0,
-            value_thb=8400.0,
+            value_usd=240.0,
+            value_thb=8000.0,
         ),
         # Closed row MUST be excluded from totals
         _notion_holding_page(
@@ -783,6 +966,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     history_pages: list[dict[str, Any]] = []
     writes: list[tuple[str, str, dict[str, Any]]] = []
     fetched_tickers: list[str] = []
+    captured_overrides: dict[str, str] = {}
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
@@ -795,18 +979,27 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             return httpx.Response(200, json={"id": "hist-2026-11-28"})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    def _fake_fetcher(tickers: Any) -> MarketSnapshot:
+    def _fake_fetcher(
+        tickers: Any,
+        *,
+        symbol_overrides: dict[str, str] | None = None,
+    ) -> MarketSnapshot:
         fetched_tickers.clear()
         fetched_tickers.extend(list(tickers))
+        captured_overrides.clear()
+        captured_overrides.update(symbol_overrides or {})
         return MarketSnapshot(
             usd_thb=34.0,
-            quotes={"SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294)},
+            quotes={
+                "SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294),
+                "MTS-GOLD": Quote("MTS-GOLD", "GC=F", price_usd=2500.0, prev_close_usd=2480.0, daily_change_pct=0.0081),
+            },
         )
 
     # Expected full-portfolio totals:
-    # Value USD = 350 (SCHG) + 550 (MF) + 250 (GOLD) = 1,150.0
-    # Value THB = 11,900 (SCHG) + 18,500 (MF) + 8,400 (GOLD) = 38,800.0
-    # Cost USD  = 300 (SCHG) + 500 (MF) + 200 (GOLD) = 1,000.0
+    # Value USD = 350 (SCHG) + 250 (MTS-GOLD = 0.1 * 2500) + 550 (MF) = 1,150.0
+    # Value THB = 11,900 (SCHG) + 8,500 (MTS-GOLD = 250 * 34) + 18,500 (MF) = 38,900.0
+    # Cost USD  = 300 (SCHG) + 200 (MTS-GOLD) + 500 (MF) = 1,000.0
     # P/L USD   = +150.0, P/L % = 0.15, active_holdings = 3
 
     # 1. Dry-run when snapshot does not exist -> WOULD_CREATE, 0 writes
@@ -819,11 +1012,12 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             notion_client=notion,
             market_fetcher=_fake_fetcher,
         )
-    assert fetched_tickers == ["SCHG"]
+    assert fetched_tickers == ["SCHG", "MTS-GOLD"]
+    assert captured_overrides == {"MTS-GOLD": "GC=F"}
     assert r_dry.action == "WOULD_CREATE"
     assert r_dry.active_holdings == 3
     assert r_dry.value_usd == pytest.approx(1150.0)
-    assert r_dry.value_thb == pytest.approx(38800.0)
+    assert r_dry.value_thb == pytest.approx(38900.0)
     assert r_dry.cost_usd == pytest.approx(1000.0)
     assert r_dry.pl_usd == pytest.approx(150.0)
     assert r_dry.pl_pct == pytest.approx(0.15)
@@ -845,7 +1039,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     assert created_props["Snapshot"]["title"][0]["text"]["content"] == "2026-11-28"
     assert created_props["Date"]["date"]["start"] == "2026-11-28"
     assert created_props["Value USD"]["number"] == pytest.approx(1150.0)
-    assert created_props["Value THB"]["number"] == pytest.approx(38800.0)
+    assert created_props["Value THB"]["number"] == pytest.approx(38900.0)
     assert created_props["Cost USD"]["number"] == pytest.approx(1000.0)
     assert created_props["P/L USD"]["number"] == pytest.approx(150.0)
     assert created_props["P/L %"]["number"] == pytest.approx(0.15)
@@ -859,7 +1053,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
                 "Snapshot": {"type": "title", "title": [{"plain_text": "2026-11-28"}]},
                 "Date": {"type": "date", "date": {"start": "2026-11-28"}},
                 "Value USD": {"type": "number", "number": 1150.0},
-                "Value THB": {"type": "number", "number": 38800.0},
+                "Value THB": {"type": "number", "number": 38900.0},
                 "Cost USD": {"type": "number", "number": 1000.0},
                 "P/L USD": {"type": "number", "number": 150.0},
                 "P/L %": {"type": "number", "number": 0.15},

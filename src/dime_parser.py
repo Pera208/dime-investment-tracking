@@ -54,6 +54,10 @@ _SUMMARY_STOP_RE = re.compile(
     r"^(?:total\s+(?:buy|sell)\b|order\s+summary\b|summary\s+of\b|net\s+settlement\b)",
     re.IGNORECASE,
 )
+_EFFECTIVE_DATE_RE = re.compile(
+    r"(?:effective\s+date|trade\s+date|วันที่ทำรายการ)\s*[:：]?\s*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
 
 # Line 1: Order ID, DD/MM/YYYY, Type, Ticker, Unit, Unit Price, Currency,
 #         Gross USD, Fee incl. VAT USD, Withholding Tax USD, Total USD
@@ -195,6 +199,53 @@ _STATEMENT_FX_RE = re.compile(
     r"(?:USD\s*/\s*THB\s*[:=]?\s*|1\s*USD\s*=\s*|Exchange\s+Rate[^0-9]{0,20})([0-9]{2}\.[0-9]+)",
     re.IGNORECASE,
 )
+_CASH_BALANCE_RE = re.compile(
+    rf"(?:cash\s+balance(?:\s*\(USD\))?|ending\s+cash(?:\s+balance)?|เงินสดคงเหลือ)"
+    rf"[^\n0-9]{{0,40}}\$?(?P<amount>{_NUM})(?:\s*USD)?",
+    re.IGNORECASE,
+)
+_CUMULATIVE_DIVIDENDS_RE = re.compile(
+    rf"(?:cumulative\s+dividends?|total\s+dividends?|dividends?\s+received|เงินปันผลสะสม|เงินปันผลรวม)"
+    rf"[^\n0-9]{{0,40}}\$?(?P<amount>{_NUM})(?:\s*USD)?",
+    re.IGNORECASE,
+)
+_EN_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_TH_MONTH_MAP: dict[str, int] = {
+    "ม.ค.": 1, "มกราคม": 1,
+    "ก.พ.": 2, "กุมภาพันธ์": 2,
+    "มี.ค.": 3, "มีนาคม": 3,
+    "เม.ย.": 4, "เมษายน": 4,
+    "พ.ค.": 5, "พฤษภาคม": 5,
+    "มิ.ย.": 6, "มิถุนายน": 6,
+    "ก.ค.": 7, "กรกฎาคม": 7,
+    "ส.ค.": 8, "สิงหาคม": 8,
+    "ก.ย.": 9, "กันยายน": 9,
+    "ต.ค.": 10, "ตุลาคม": 10,
+    "พ.ย.": 11, "พฤศจิกายน": 11,
+    "ธ.ค.": 12, "ธันวาคม": 12,
+}
+_EN_MONTH_YEAR_RE = re.compile(
+    r"\b(" + "|".join(_EN_MONTH_MAP.keys()) + r")\.?\s+(20\d{2}|25\d{2})\b",
+    re.IGNORECASE,
+)
+_TH_MONTH_YEAR_RE = re.compile(
+    r"(" + "|".join(re.escape(k) for k in _TH_MONTH_MAP.keys()) + r")\s*(20\d{2}|25\d{2})",
+)
+_ISO_YEAR_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])(?:-\d{2})?\b")
+_DMY_DATE_RE = re.compile(r"\b(\d{2})/(0[1-9]|1[0-2])/(20\d{2})\b")
 
 
 @dataclass(frozen=True)
@@ -203,7 +254,7 @@ class ParsedTrade:
 
     order_id: str
     ticker: str
-    trade_date: str  # ISO YYYY-MM-DD
+    trade_date: str  # ISO YYYY-MM-DD (Effective Date when present, else Settlement Date)
     trade_type: str  # BUY, SELL, REW, EXC, EXP
     shares: float
     price_usd: float
@@ -245,6 +296,10 @@ class ParsedMonthlyStatement:
     mutual_funds: tuple[MutualFundHolding, ...]
     offshore_holdings: tuple[OffshoreHoldingSnapshot, ...]
     statement_usd_thb: float | None = None
+    statement_month: str | None = None  # YYYY-MM
+    cash_usd: float | None = None
+    cumulative_dividends_usd: float | None = None
+    page_count: int = 0
 
 
 def _parse_number(raw: str) -> float:
@@ -263,10 +318,48 @@ def _parse_pct_decimal(raw: str) -> float:
 
 
 def _parse_dime_date(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
+        try:
+            return datetime.strptime(cleaned, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError as exc:
+            raise DimeParseError(f"Invalid date {raw!r}; expected DD/MM/YYYY or YYYY-MM-DD") from exc
     try:
-        return datetime.strptime(raw.strip(), "%d/%m/%Y").strftime("%Y-%m-%d")
+        return datetime.strptime(cleaned, "%d/%m/%Y").strftime("%Y-%m-%d")
     except ValueError as exc:
         raise DimeParseError(f"Invalid settlement date {raw!r}; expected DD/MM/YYYY") from exc
+
+
+def extract_statement_month(text: str) -> str | None:
+    """Extract statement month ``YYYY-MM`` from English/Thai statement headers or email subjects."""
+    if not text:
+        return None
+
+    m_en = _EN_MONTH_YEAR_RE.search(text)
+    if m_en:
+        month = _EN_MONTH_MAP[m_en.group(1).lower()]
+        year = int(m_en.group(2))
+        if year >= 2400:
+            year -= 543
+        return f"{year:04d}-{month:02d}"
+
+    m_th = _TH_MONTH_YEAR_RE.search(text)
+    if m_th:
+        month = _TH_MONTH_MAP[m_th.group(1)]
+        year = int(m_th.group(2))
+        if year >= 2400:
+            year -= 543
+        return f"{year:04d}-{month:02d}"
+
+    m_iso = _ISO_YEAR_MONTH_RE.search(text)
+    if m_iso:
+        return f"{m_iso.group(1)}-{m_iso.group(2)}"
+
+    m_dmy = _DMY_DATE_RE.search(text)
+    if m_dmy:
+        return f"{m_dmy.group(3)}-{m_dmy.group(2)}"
+
+    return None
 
 
 def is_non_us_confirmation_text(text: str) -> bool:
@@ -347,16 +440,26 @@ def parse_confirmation_text(text: str) -> list[ParsedTrade]:
 
     - Maps ``SEL`` -> ``SELL`` and normalizes ``BUY`` -> ``BUY``.
     - Strips/ignores the ``[Exchange]`` prefix on line 2.
-    - Converts ``DD/MM/YYYY`` dates to ISO ``YYYY-MM-DD``.
+    - Uses ``Effective Date`` from the PDF header when present (falling back to
+      each row's ``Settlement Date``) so T+1 settlement doesn't misalign with ex-split dates.
+    - Disambiguates same-PDF partial fills sharing ``(order_id, ticker)`` by appending
+      ``#<idx>`` (e.g., ``013156#2``) on subsequent fills so ``INSERT OR IGNORE`` never
+      silently drops a partial fill.
     - Parses comma-formatted numbers (e.g., ``4,952.24``).
     - Ignores the Page 2 summary box (``Total Buy`` / ``Total Sell``).
     """
     lines = [line.strip() for line in text.splitlines()]
 
+    effective_date_iso: str | None = None
+    eff_match = _EFFECTIVE_DATE_RE.search(text)
+    if eff_match:
+        effective_date_iso = _parse_dime_date(eff_match.group(1))
+
     has_order_history_header = any(_ORDER_HISTORY_HEADER_RE.search(line) for line in lines)
     in_order_history = not has_order_history_header
 
     trades: list[ParsedTrade] = []
+    seen_fill_counts: dict[tuple[str, str], int] = {}
     idx = 0
     total_lines = len(lines)
 
@@ -415,11 +518,20 @@ def parse_confirmation_text(text: str) -> list[ParsedTrade]:
         else:
             fx_rate = 0.0
 
+        base_order_id = m1.group("order_id").strip()
+        ticker = m1.group("ticker").strip().upper()
+        fill_key = (base_order_id, ticker)
+        fill_num = seen_fill_counts.get(fill_key, 0) + 1
+        seen_fill_counts[fill_key] = fill_num
+        disambiguated_order_id = base_order_id if fill_num == 1 else f"{base_order_id}#{fill_num}"
+
+        trade_date_iso = effective_date_iso or _parse_dime_date(m1.group("date"))
+
         trades.append(
             ParsedTrade(
-                order_id=m1.group("order_id").strip(),
-                ticker=m1.group("ticker").strip().upper(),
-                trade_date=_parse_dime_date(m1.group("date")),
+                order_id=disambiguated_order_id,
+                ticker=ticker,
+                trade_date=trade_date_iso,
                 trade_type=trade_type,
                 shares=_parse_number(m1.group("shares")),
                 price_usd=_parse_number(m1.group("price_usd")),
@@ -579,13 +691,43 @@ def _parse_offshore_holdings_from_text(
     return results
 
 
+def _parse_cash_and_dividends(pages: Sequence[str], full_text: str) -> tuple[float | None, float | None]:
+    """Extract Cash Balance (USD) and Cumulative Dividends (USD), preferring Page 3."""
+    search_sources: list[str] = []
+    if len(pages) >= 3:
+        search_sources.append(pages[2])
+    search_sources.append(full_text)
+
+    cash_usd: float | None = None
+    cum_div_usd: float | None = None
+
+    for source in search_sources:
+        if cash_usd is None:
+            m_cash = _CASH_BALANCE_RE.search(source)
+            if m_cash:
+                cash_usd = _parse_number(m_cash.group("amount"))
+        if cum_div_usd is None:
+            m_div = _CUMULATIVE_DIVIDENDS_RE.search(source)
+            if m_div:
+                cum_div_usd = _parse_number(m_div.group("amount"))
+        if cash_usd is not None and cum_div_usd is not None:
+            break
+
+    return cash_usd, cum_div_usd
+
+
 def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatement:
-    """Parse Mutual Fund holdings (Page 2) and Offshore US share counts (Pages 5–6)."""
+    """Parse Mutual Funds (Page 2), Offshore Cash/Dividends (Page 3), and Offshore shares (Pages 5–6)."""
     cleaned_pages = [_dedupe_faux_bold_text(page) for page in pages]
     full_text = "\n".join(cleaned_pages)
 
     fx_match = _STATEMENT_FX_RE.search(full_text)
     statement_usd_thb = float(fx_match.group(1)) if fx_match else None
+    statement_month = extract_statement_month(cleaned_pages[0] if cleaned_pages else full_text)
+    if statement_month is None:
+        statement_month = extract_statement_month(full_text)
+
+    cash_usd, cumulative_dividends_usd = _parse_cash_and_dividends(cleaned_pages, full_text)
 
     # Mutual Funds: prefer Page 2 (index 1) when multi-page, with header-gated fallback
     if len(cleaned_pages) >= 2:
@@ -627,6 +769,10 @@ def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatemen
         mutual_funds=tuple(mutual_funds),
         offshore_holdings=tuple(offshore_holdings),
         statement_usd_thb=statement_usd_thb,
+        statement_month=statement_month,
+        cash_usd=cash_usd,
+        cumulative_dividends_usd=cumulative_dividends_usd,
+        page_count=len(cleaned_pages),
     )
 
 

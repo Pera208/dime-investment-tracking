@@ -11,13 +11,20 @@ from datetime import date, datetime
 from typing import Sequence
 
 from src.config import Config, load_config
+from src.ledger import Ledger
 from src.market_data import MarketSnapshot, fetch_market_data
 from src.notion_sync import (
     NotionSyncClient,
     build_history_snapshot_properties,
     diff_notion_properties,
 )
-from src.sync_prices import ICT_TZ, fetch_snapshot_for_pages, is_eligible_for_price_sync
+from src.ops import default_lock_path, sync_lock, trim_log_file
+from src.sync_prices import (
+    ICT_TZ,
+    fetch_snapshot_for_pages,
+    is_active_cash_holding,
+    is_eligible_for_price_sync,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +61,7 @@ def run_sync_history(
     snapshot_date: str | date | None = None,
     notion_client: NotionSyncClient | None = None,
     market_fetcher: Callable[..., MarketSnapshot] | None = None,
+    _acquire_lock: bool = True,
 ) -> HistorySyncResult:
     """Compute zero-drift EOD portfolio totals and upsert today's snapshot in Notion."""
     if not config.notion_holdings_db_id or not config.notion_history_db_id:
@@ -62,91 +70,125 @@ def run_sync_history(
         )
 
     snap_date = _resolve_snapshot_date(snapshot_date)
-    notion_ctx = (
-        nullcontext(notion_client)
-        if notion_client is not None
-        else NotionSyncClient(config.notion_token)
+    lock_ctx = (
+        sync_lock(default_lock_path(config.db_path))
+        if (_acquire_lock and not dry_run)
+        else nullcontext()
     )
-    fetch_fn = market_fetcher or fetch_market_data
 
-    with notion_ctx as notion:
-        all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
-        eligible_pages = [p for p in all_pages if is_eligible_for_price_sync(p)]
-        non_us_active_pages = [
-            p for p in all_pages if p.status == "Active" and not is_eligible_for_price_sync(p)
-        ]
-        snapshot = fetch_snapshot_for_pages(fetch_fn, eligible_pages)
+    cached_fx: float | None = None
+    if str(config.db_path) != ":memory:" and config.db_path.exists():
+        with Ledger.open_dry_run_copy(
+            config.db_path,
+            include_fees_in_cost=config.include_fees_in_cost,
+        ) as ro_ledger:
+            cached_fx = ro_ledger.get_cached_usd_thb()
 
-        total_value_usd = 0.0
-        total_value_thb = 0.0
-        total_cost_usd = 0.0
-        active_counted = 0
-
-        for page in eligible_pages:
-            quote = snapshot.quotes.get(page.ticker)
-            if quote is None:
-                logger.warning(
-                    "No Yahoo Finance quote returned for %s during history sync; using existing values.",
-                    page.ticker,
-                )
-                value_usd = page.value_usd
-                value_thb = page.value_thb
-            else:
-                value_usd = page.current_shares * quote.price_usd
-                value_thb = value_usd * snapshot.usd_thb
-
-            total_value_usd += value_usd
-            total_value_thb += value_thb
-            total_cost_usd += page.cost_usd
-            active_counted += 1
-
-        # Include existing Value ($), Value (฿), and Cost ($) from all other Active non-US rows
-        # (e.g., Mutual Fund, Gold, DR, Crypto, Cash) so daily snapshots match the full dashboard.
-        for non_us in non_us_active_pages:
-            total_value_usd += non_us.value_usd
-            total_value_thb += non_us.value_thb
-            total_cost_usd += non_us.cost_usd
-            active_counted += 1
-
-        pl_usd = total_value_usd - total_cost_usd
-        pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
-
-        desired_props = build_history_snapshot_properties(
-            snapshot_date=snap_date,
-            value_usd=total_value_usd,
-            value_thb=total_value_thb,
-            cost_usd=total_cost_usd,
-            pl_usd=pl_usd,
-            pl_pct=pl_pct,
-            usd_thb=snapshot.usd_thb,
+    with lock_ctx:
+        notion_ctx = (
+            nullcontext(notion_client)
+            if notion_client is not None
+            else NotionSyncClient(config.notion_token)
         )
+        fetch_fn = market_fetcher or fetch_market_data
 
-        existing_page = notion.find_history_snapshot_page(
-            config.notion_history_db_id,
-            snap_date,
-        )
-
-        if existing_page is None:
-            if dry_run:
-                action = "WOULD_CREATE"
-                page_id = None
-            else:
-                created = notion.create_page(config.notion_history_db_id, desired_props)
-                action = "CREATED"
-                page_id = str(created["id"])
-        else:
-            page_id = str(existing_page["id"])
-            patch_props = diff_notion_properties(
-                existing_page.get("properties") or {},
-                desired_props,
+        with notion_ctx as notion:
+            all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
+            eligible_pages = [p for p in all_pages if is_eligible_for_price_sync(p)]
+            cash_active_pages = [p for p in all_pages if is_active_cash_holding(p)]
+            non_us_active_pages = [
+                p
+                for p in all_pages
+                if p.status == "Active"
+                and not is_eligible_for_price_sync(p)
+                and not is_active_cash_holding(p)
+            ]
+            snapshot = fetch_snapshot_for_pages(
+                fetch_fn,
+                eligible_pages,
+                fallback_usd_thb=cached_fx,
             )
-            if not patch_props:
-                action = "UNCHANGED"
-            elif dry_run:
-                action = "WOULD_UPDATE"
+
+            total_value_usd = 0.0
+            total_value_thb = 0.0
+            total_cost_usd = 0.0
+            active_counted = 0
+
+            for page in eligible_pages:
+                quote = snapshot.quotes.get(page.ticker)
+                if quote is None:
+                    logger.warning(
+                        "No Yahoo Finance quote returned for %s during history sync; using existing values.",
+                        page.ticker,
+                    )
+                    value_usd = page.value_usd
+                    value_thb = page.value_thb
+                else:
+                    value_usd = page.current_shares * quote.price_usd
+                    value_thb = value_usd * snapshot.usd_thb
+
+                total_value_usd += value_usd
+                total_value_thb += value_thb
+                total_cost_usd += page.cost_usd
+                active_counted += 1
+
+            for cash_page in cash_active_pages:
+                cash_usd = cash_page.current_shares
+                total_value_usd += cash_usd
+                total_value_thb += cash_usd * snapshot.usd_thb
+                total_cost_usd += cash_page.cost_usd if cash_page.cost_usd > 0 else cash_usd
+                active_counted += 1
+
+            # Include existing Value ($), Value (฿), and Cost ($) from all other Active non-US rows
+            # (e.g., Mutual Fund, DR, Crypto) so daily snapshots match the full dashboard.
+            for non_us in non_us_active_pages:
+                total_value_usd += non_us.value_usd
+                total_value_thb += non_us.value_thb
+                total_cost_usd += non_us.cost_usd
+                active_counted += 1
+
+            pl_usd = total_value_usd - total_cost_usd
+            pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
+
+            desired_props = build_history_snapshot_properties(
+                snapshot_date=snap_date,
+                value_usd=total_value_usd,
+                value_thb=total_value_thb,
+                cost_usd=total_cost_usd,
+                pl_usd=pl_usd,
+                pl_pct=pl_pct,
+                usd_thb=snapshot.usd_thb,
+            )
+
+            existing_page = notion.find_history_snapshot_page(
+                config.notion_history_db_id,
+                snap_date,
+            )
+
+            if existing_page is None:
+                if dry_run:
+                    action = "WOULD_CREATE"
+                    page_id = None
+                else:
+                    created = notion.create_page(config.notion_history_db_id, desired_props)
+                    action = "CREATED"
+                    page_id = str(created["id"])
             else:
-                notion.update_page(page_id, patch_props)
-                action = "UPDATED"
+                page_id = str(existing_page["id"])
+                patch_props = diff_notion_properties(
+                    existing_page.get("properties") or {},
+                    desired_props,
+                )
+                if not patch_props:
+                    action = "UNCHANGED"
+                elif dry_run:
+                    action = "WOULD_UPDATE"
+                else:
+                    notion.update_page(page_id, patch_props)
+                    action = "UPDATED"
+
+        if not dry_run and str(config.db_path) != ":memory:":
+            trim_log_file(config.db_path.parent / "cron.log")
 
     return HistorySyncResult(
         dry_run=dry_run,

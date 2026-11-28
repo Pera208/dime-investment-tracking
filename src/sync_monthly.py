@@ -28,6 +28,7 @@ from src.dime_parser import (
     MutualFundHolding,
     OffshoreHoldingSnapshot,
     ParsedMonthlyStatement,
+    extract_statement_month,
 )
 from src.gmail_client import GmailClient
 from src.ledger import HoldingRecord, Ledger
@@ -35,14 +36,17 @@ from src.market_data import MarketDataError, fetch_market_data
 from src.notion_sync import (
     NotionHoldingPage,
     NotionSyncClient,
+    build_cash_holding_properties,
     build_mutual_fund_properties,
     diff_notion_properties,
 )
+from src.ops import create_rolling_backup, default_lock_path, sync_lock, trim_log_file
 from src.sync_prices import ICT_TZ
 
 logger = logging.getLogger(__name__)
 
 SHARE_RECONCILE_TOLERANCE = 1e-4
+USD_CASH_TICKER = "USD-CASH"
 
 
 def normalize_ticker_key(name: str) -> str:
@@ -88,6 +92,10 @@ class MonthlySyncResult:
     funds_unchanged: int = 0
     funds_ignored: int = 0
     funds_unmatched: int = 0
+    statement_month: str | None = None
+    cash_usd: float | None = None
+    cumulative_dividends_usd: float | None = None
+    cash_action: str = ""  # "CREATED" | "UPDATED" | "WOULD_CREATE" | "WOULD_UPDATE" | "UNCHANGED"
     offshore_checked: int = 0
     discrepancies: list[ShareDiscrepancy] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -108,8 +116,9 @@ def _resolve_usd_thb(
     statement: ParsedMonthlyStatement,
     *,
     fx_fetcher: Callable[[], float] | None = None,
+    cached_usd_thb: float | None = None,
 ) -> float:
-    """Resolve USD/THB FX rate via live market data, falling back to statement FX."""
+    """Resolve USD/THB FX rate via live market data, falling back to statement or cached FX."""
     if fx_fetcher is not None:
         try:
             rate = float(fx_fetcher())
@@ -119,7 +128,7 @@ def _resolve_usd_thb(
             logger.warning("Custom fx_fetcher failed (%s); falling back to statement FX.", exc)
     else:
         try:
-            snapshot = fetch_market_data([])
+            snapshot = fetch_market_data([], fallback_usd_thb=cached_usd_thb)
             if snapshot.usd_thb > 0:
                 return snapshot.usd_thb
         except (MarketDataError, Exception) as exc:
@@ -127,6 +136,10 @@ def _resolve_usd_thb(
 
     if statement.statement_usd_thb and statement.statement_usd_thb > 0:
         return statement.statement_usd_thb
+
+    if cached_usd_thb and cached_usd_thb > 0:
+        logger.warning("Using cached SQLite USD/THB %.4f for Monthly Statement sync.", cached_usd_thb)
+        return cached_usd_thb
 
     raise MarketDataError("Unable to determine USD/THB FX rate from live market data or statement.")
 
@@ -296,6 +309,58 @@ def _sync_statement_mutual_funds(
         )
 
 
+def _upsert_usd_cash_holding(
+    *,
+    cash_usd: float,
+    statement_month: str,
+    usd_thb: float,
+    sync_iso: str,
+    notion: NotionSyncClient | None,
+    holdings_by_ticker: dict[str, NotionHoldingPage],
+    holdings_db_id: str,
+    dry_run: bool,
+) -> str:
+    """Upsert the ``USD-CASH`` row in Notion ``Dime Investment``."""
+    value_thb = cash_usd * usd_thb
+    notes = f"As of {statement_month} statement"
+    key = normalize_ticker_key(USD_CASH_TICKER)
+    existing_page = holdings_by_ticker.get(key)
+
+    if existing_page is None:
+        if dry_run or notion is None:
+            return "WOULD_CREATE"
+        props = build_cash_holding_properties(
+            cash_usd=cash_usd,
+            value_thb=value_thb,
+            last_synced_iso=sync_iso,
+            notes=notes,
+            ticker=USD_CASH_TICKER,
+            include_ticker=True,
+        )
+        notion.create_page(holdings_db_id, props)
+        return "CREATED"
+
+    desired_props = build_cash_holding_properties(
+        cash_usd=cash_usd,
+        value_thb=value_thb,
+        last_synced_iso=sync_iso,
+        notes=notes,
+        ticker=USD_CASH_TICKER,
+        include_ticker=False,
+    )
+    patch_props = diff_notion_properties(
+        existing_page.properties,
+        desired_props,
+        volatile_keys=frozenset({"Last Synced"}),
+    )
+    if not patch_props:
+        return "UNCHANGED"
+    if dry_run or notion is None:
+        return "WOULD_UPDATE"
+    notion.update_page(existing_page.page_id, patch_props)
+    return "UPDATED"
+
+
 def run_sync_monthly(
     config: Config,
     *,
@@ -309,8 +374,9 @@ def run_sync_monthly(
     notion_client: NotionSyncClient | None = None,
     fx_fetcher: Callable[[], float] | None = None,
     now_ict: datetime | None = None,
+    _acquire_lock: bool = True,
 ) -> MonthlySyncResult:
-    """Parse Dime! Monthly Statement PDF(s), sync Mutual Funds to Notion, and reconcile US shares.
+    """Parse Dime! Monthly Statement PDF(s), sync Mutual Funds & USD-CASH to Notion, and reconcile US shares.
 
     By default (``scan_all=False``), only the most recent Monthly Statement email is
     inspected so older historical statements do not trigger false share discrepancies
@@ -323,171 +389,260 @@ def run_sync_monthly(
     target_db = Path(db_path) if db_path is not None else config.db_path
     result = MonthlySyncResult(dry_run=dry_run, synced_at_ict=sync_iso)
 
-    if dry_run:
-        ledger_ctx = Ledger.open_dry_run_copy(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
-    else:
-        ledger_ctx = Ledger(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
+    lock_ctx = (
+        sync_lock(default_lock_path(target_db))
+        if (_acquire_lock and not dry_run)
+        else nullcontext()
+    )
 
-    parsed_statements: list[tuple[ParsedMonthlyStatement, tuple[str, str] | None]] = []
+    with lock_ctx:
+        if not dry_run:
+            create_rolling_backup(target_db)
 
-    with ledger_ctx as ledger:
-        if pdf_path is not None:
-            path = Path(pdf_path)
-            logger.info("Using local Monthly Statement PDF: %s", path.name)
-            try:
-                stmt = dime_parser.parse_monthly_statement_pdf(
-                    path,
-                    password=config.dime_pdf_password or None,
-                )
-                result.pdfs_parsed += 1
-                parsed_statements.append((stmt, None))
-            except (DimeParseError, OSError) as exc:
-                err = f"Failed to parse Monthly Statement PDF {str(path)!r}: {exc}"
-                logger.error(err)
-                result.errors.append(err)
+        if dry_run:
+            ledger_ctx = Ledger.open_dry_run_copy(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
+            )
         else:
-            client_ctx = (
-                nullcontext(gmail_client)
-                if gmail_client is not None
-                else GmailClient(config.gmail_address, config.gmail_app_password)
+            ledger_ctx = Ledger(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
             )
 
-            def _handle_skipped(message_id: str, subject: str) -> None:
-                result.emails_matched += 1
-                result.emails_skipped += 1
-                if not scan_all:
-                    logger.info(
-                        "Latest Monthly Statement email already processed: %r (%s); "
-                        "skipping older statements (pass --all to scan older ones).",
-                        subject,
-                        message_id,
+        # (statement, (message_id, subject, email_date) | None, pdf_filename)
+        parsed_statements: list[
+            tuple[ParsedMonthlyStatement, tuple[str, str, str] | None, str]
+        ] = []
+
+        with ledger_ctx as ledger:
+            if pdf_path is not None:
+                path = Path(pdf_path)
+                logger.info("Using local Monthly Statement PDF: %s", path.name)
+                try:
+                    stmt = dime_parser.parse_monthly_statement_pdf(
+                        path,
+                        password=config.dime_pdf_password or None,
                     )
-
-            with client_ctx as client:
-                for email_msg in client.iter_monthly_statement_emails(
-                    since=since_date,
-                    mailbox=mailbox,
-                    skip_message_ids=ledger.is_email_processed,
-                    on_skipped=_handle_skipped,
-                    latest_only=not scan_all,
-                ):
-                    result.emails_matched += 1
-                    pdf_names = ", ".join(a.filename for a in email_msg.attachments) or "(none)"
-                    logger.info(
-                        "Selected Monthly Statement email %r | PDF(s): %s",
-                        email_msg.subject,
-                        pdf_names,
-                    )
-
-                    if ledger.is_email_processed(email_msg.message_id):
-                        result.emails_skipped += 1
-                        continue
-
-                    if not email_msg.attachments:
+                    result.pdfs_parsed += 1
+                    if not stmt.mutual_funds:
                         logger.warning(
-                            "Monthly Statement email %s (%r) has 0 PDF attachments; "
-                            "not marking in processed_emails.",
-                            email_msg.message_id,
-                            email_msg.subject,
+                            "Monthly Statement PDF %r parsed 0 mutual funds (pages=%d, offshore=%d, cash_usd=%s).",
+                            path.name,
+                            stmt.page_count,
+                            len(stmt.offshore_holdings),
+                            stmt.cash_usd,
                         )
-                        result.emails_processed += 1
-                        continue
-
-                    email_had_error = False
-                    extracted_any = False
-
-                    for attachment in email_msg.attachments:
-                        try:
-                            stmt = dime_parser.parse_monthly_statement_pdf(
-                                attachment.data,
-                                password=config.dime_pdf_password or None,
-                            )
-                        except DimeParseError as exc:
-                            err = (
-                                f"Failed to parse Monthly Statement {attachment.filename!r} from "
-                                f"{email_msg.message_id} ({email_msg.subject!r}): {exc}"
-                            )
-                            logger.error(err)
-                            result.errors.append(err)
-                            email_had_error = True
-                            continue
-
-                        result.pdfs_parsed += 1
-                        if stmt.mutual_funds or stmt.offshore_holdings:
-                            extracted_any = True
-                            parsed_statements.append(
-                                (stmt, (email_msg.message_id, email_msg.subject))
-                            )
-
-                    if not extracted_any and not email_had_error:
-                        logger.warning(
-                            "Monthly Statement email %s (%r) parsed 0 mutual funds and 0 offshore "
-                            "holdings; not marking in processed_emails.",
-                            email_msg.message_id,
-                            email_msg.subject,
-                        )
-
-                    result.emails_processed += 1
-
-        if not parsed_statements:
-            return result
-
-        sqlite_holdings = {h.ticker.upper(): h for h in ledger.get_all_holdings()}
-
-        # Fetch Notion holdings once if any statement has Mutual Fund rows to sync
-        has_mutual_funds = any(stmt.mutual_funds for stmt, _ in parsed_statements)
-        notion_ctx = None
-        if has_mutual_funds:
-            if notion_client is not None:
-                notion_ctx = nullcontext(notion_client)
-            elif config.notion_holdings_db_id and config.notion_token:
-                notion_ctx = NotionSyncClient(config.notion_token)
+                    parsed_statements.append((stmt, None, path.name))
+                except (DimeParseError, OSError) as exc:
+                    err = f"Failed to parse Monthly Statement PDF {str(path)!r}: {exc}"
+                    logger.error(err)
+                    result.errors.append(err)
             else:
-                raise ValueError(
-                    "Missing NOTION_TOKEN or NOTION_HOLDINGS_DB_ID for Mutual Fund sync."
+                client_ctx = (
+                    nullcontext(gmail_client)
+                    if gmail_client is not None
+                    else GmailClient(config.gmail_address, config.gmail_app_password)
                 )
 
-        if notion_ctx is not None:
-            with notion_ctx as notion:
-                holdings_pages = notion.fetch_holdings(config.notion_holdings_db_id)
-                holdings_by_ticker = {
-                    normalize_ticker_key(h.ticker): h for h in holdings_pages if h.ticker
-                }
+                def _handle_skipped(message_id: str, subject: str) -> None:
+                    result.emails_matched += 1
+                    result.emails_skipped += 1
+                    if not scan_all:
+                        logger.info(
+                            "Latest Monthly Statement email already processed: %r (%s); "
+                            "skipping older statements (pass --all to scan older ones).",
+                            subject,
+                            message_id,
+                        )
 
-                for stmt, email_meta in parsed_statements:
-                    if stmt.mutual_funds:
-                        usd_thb = _resolve_usd_thb(stmt, fx_fetcher=fx_fetcher)
-                        result.usd_thb = usd_thb
-                        _sync_statement_mutual_funds(
-                            stmt.mutual_funds,
-                            notion=notion,
-                            holdings_by_ticker=holdings_by_ticker,
-                            ignored_tickers=config.ignored_tickers,
+                with client_ctx as client:
+                    for email_msg in client.iter_monthly_statement_emails(
+                        since=since_date,
+                        mailbox=mailbox,
+                        skip_message_ids=ledger.is_email_processed,
+                        on_skipped=_handle_skipped,
+                        latest_only=not scan_all,
+                    ):
+                        result.emails_matched += 1
+                        pdf_names = ", ".join(a.filename for a in email_msg.attachments) or "(none)"
+                        logger.info(
+                            "Selected Monthly Statement email %r (date=%s) | PDF(s): %s",
+                            email_msg.subject,
+                            email_msg.date or "unknown",
+                            pdf_names,
+                        )
+
+                        if ledger.is_email_processed(email_msg.message_id):
+                            result.emails_skipped += 1
+                            continue
+
+                        if not email_msg.attachments:
+                            logger.warning(
+                                "Monthly Statement email %s (%r, date=%s) has 0 PDF attachments; "
+                                "not marking in processed_emails.",
+                                email_msg.message_id,
+                                email_msg.subject,
+                                email_msg.date or "unknown",
+                            )
+                            result.emails_processed += 1
+                            continue
+
+                        email_had_error = False
+                        extracted_any = False
+
+                        for attachment in email_msg.attachments:
+                            try:
+                                stmt = dime_parser.parse_monthly_statement_pdf(
+                                    attachment.data,
+                                    password=config.dime_pdf_password or None,
+                                )
+                            except DimeParseError as exc:
+                                err = (
+                                    f"Failed to parse Monthly Statement {attachment.filename!r} from "
+                                    f"{email_msg.message_id} ({email_msg.subject!r}): {exc}"
+                                )
+                                logger.error(err)
+                                result.errors.append(err)
+                                email_had_error = True
+                                continue
+
+                            result.pdfs_parsed += 1
+                            if not stmt.mutual_funds:
+                                logger.warning(
+                                    "Monthly Statement parsed 0 mutual funds | subject=%r | date=%s | "
+                                    "pdf=%r | pages=%d | offshore=%d | cash_usd=%s",
+                                    email_msg.subject,
+                                    email_msg.date or "unknown",
+                                    attachment.filename,
+                                    stmt.page_count,
+                                    len(stmt.offshore_holdings),
+                                    stmt.cash_usd,
+                                )
+
+                            has_any_data = bool(
+                                stmt.mutual_funds
+                                or stmt.offshore_holdings
+                                or stmt.cash_usd is not None
+                                or stmt.cumulative_dividends_usd is not None
+                            )
+                            if has_any_data:
+                                extracted_any = True
+                                parsed_statements.append(
+                                    (
+                                        stmt,
+                                        (email_msg.message_id, email_msg.subject, email_msg.date),
+                                        attachment.filename,
+                                    )
+                                )
+
+                        if not extracted_any and not email_had_error:
+                            logger.warning(
+                                "Monthly Statement email %s (%r, date=%s) parsed 0 mutual funds, "
+                                "0 offshore holdings, and no cash/dividend figures; not marking in processed_emails.",
+                                email_msg.message_id,
+                                email_msg.subject,
+                                email_msg.date or "unknown",
+                            )
+
+                        result.emails_processed += 1
+
+            if not parsed_statements:
+                return result
+
+            sqlite_holdings = {h.ticker.upper(): h for h in ledger.get_all_holdings()}
+            cached_fx = ledger.get_cached_usd_thb()
+
+            # Fetch Notion holdings once if any statement has Mutual Funds or USD Cash to sync
+            needs_notion = any(
+                stmt.mutual_funds or stmt.cash_usd is not None
+                for stmt, _, _ in parsed_statements
+            )
+            notion_ctx = None
+            if needs_notion:
+                if notion_client is not None:
+                    notion_ctx = nullcontext(notion_client)
+                elif config.notion_holdings_db_id and config.notion_token:
+                    notion_ctx = NotionSyncClient(config.notion_token)
+                else:
+                    raise ValueError(
+                        "Missing NOTION_TOKEN or NOTION_HOLDINGS_DB_ID for Monthly Statement Notion sync."
+                    )
+
+            def _resolve_stmt_month(stmt: ParsedMonthlyStatement, email_meta: tuple[str, str, str] | None) -> str:
+                if stmt.statement_month:
+                    return stmt.statement_month
+                if email_meta is not None:
+                    from_subj = extract_statement_month(email_meta[1])
+                    if from_subj:
+                        return from_subj
+                    from_date = extract_statement_month(email_meta[2])
+                    if from_date:
+                        return from_date
+                return sync_time.strftime("%Y-%m")
+
+            def _process_one(
+                stmt: ParsedMonthlyStatement,
+                email_meta: tuple[str, str, str] | None,
+                *,
+                notion: NotionSyncClient | None,
+                holdings_by_ticker: dict[str, NotionHoldingPage],
+            ) -> None:
+                stmt_month = _resolve_stmt_month(stmt, email_meta)
+                result.statement_month = stmt_month
+                usd_thb: float | None = None
+
+                if stmt.mutual_funds or stmt.cash_usd is not None:
+                    usd_thb = _resolve_usd_thb(
+                        stmt,
+                        fx_fetcher=fx_fetcher,
+                        cached_usd_thb=cached_fx,
+                    )
+                    result.usd_thb = usd_thb
+
+                if stmt.mutual_funds:
+                    assert usd_thb is not None
+                    _sync_statement_mutual_funds(
+                        stmt.mutual_funds,
+                        notion=notion,
+                        holdings_by_ticker=holdings_by_ticker,
+                        ignored_tickers=config.ignored_tickers,
+                        usd_thb=usd_thb,
+                        sync_iso=sync_iso,
+                        dry_run=dry_run,
+                        result=result,
+                    )
+
+                if stmt.cash_usd is not None or stmt.cumulative_dividends_usd is not None:
+                    cash_val = stmt.cash_usd if stmt.cash_usd is not None else 0.0
+                    div_val = (
+                        stmt.cumulative_dividends_usd
+                        if stmt.cumulative_dividends_usd is not None
+                        else 0.0
+                    )
+                    ledger.upsert_monthly_snapshot(
+                        stmt_month,
+                        cash_usd=cash_val,
+                        cumulative_dividends_usd=div_val,
+                        usd_thb=usd_thb or stmt.statement_usd_thb,
+                        recorded_at=sync_iso,
+                    )
+                    result.cash_usd = stmt.cash_usd
+                    result.cumulative_dividends_usd = stmt.cumulative_dividends_usd
+
+                    if stmt.cash_usd is not None:
+                        assert usd_thb is not None
+                        result.cash_action = _upsert_usd_cash_holding(
+                            cash_usd=stmt.cash_usd,
+                            statement_month=stmt_month,
                             usd_thb=usd_thb,
                             sync_iso=sync_iso,
+                            notion=notion,
+                            holdings_by_ticker=holdings_by_ticker,
+                            holdings_db_id=config.notion_holdings_db_id,
                             dry_run=dry_run,
-                            result=result,
                         )
 
-                    if stmt.offshore_holdings:
-                        checked, discrepancies = reconcile_offshore_shares(
-                            stmt.offshore_holdings,
-                            sqlite_holdings,
-                            ignored_tickers=config.ignored_tickers,
-                        )
-                        result.offshore_checked += checked
-                        result.discrepancies.extend(discrepancies)
-
-                    if email_meta is not None:
-                        ledger.mark_email_processed(email_meta[0], subject=email_meta[1])
-        else:
-            for stmt, email_meta in parsed_statements:
                 if stmt.offshore_holdings:
                     checked, discrepancies = reconcile_offshore_shares(
                         stmt.offshore_holdings,
@@ -499,6 +654,26 @@ def run_sync_monthly(
 
                 if email_meta is not None:
                     ledger.mark_email_processed(email_meta[0], subject=email_meta[1])
+
+            if notion_ctx is not None:
+                with notion_ctx as notion:
+                    holdings_pages = notion.fetch_holdings(config.notion_holdings_db_id)
+                    holdings_by_ticker = {
+                        normalize_ticker_key(h.ticker): h for h in holdings_pages if h.ticker
+                    }
+                    for stmt, email_meta, _pdf_name in parsed_statements:
+                        _process_one(
+                            stmt,
+                            email_meta,
+                            notion=notion,
+                            holdings_by_ticker=holdings_by_ticker,
+                        )
+            else:
+                for stmt, email_meta, _pdf_name in parsed_statements:
+                    _process_one(stmt, email_meta, notion=None, holdings_by_ticker={})
+
+        if not dry_run and str(target_db) != ":memory:":
+            trim_log_file(target_db.parent / "cron.log")
 
     return result
 
@@ -522,6 +697,19 @@ def format_monthly_summary(result: MonthlySyncResult) -> str:
             f"discrepancies={len(result.discrepancies)}"
         ),
     ]
+
+    if result.cash_usd is not None or result.cumulative_dividends_usd is not None:
+        cash_str = f"${result.cash_usd:,.2f}" if result.cash_usd is not None else "N/A"
+        div_str = (
+            f"${result.cumulative_dividends_usd:,.2f}"
+            if result.cumulative_dividends_usd is not None
+            else "N/A"
+        )
+        month_str = result.statement_month or "unknown"
+        cash_act = f" [{result.cash_action}]" if result.cash_action else ""
+        lines.append(
+            f"Page 3 ({month_str}): USD Cash={cash_str}{cash_act} | Cumulative Dividends={div_str}"
+        )
 
     if result.mutual_funds:
         lines.append("")

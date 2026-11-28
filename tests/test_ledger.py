@@ -554,3 +554,212 @@ def test_sndk_8_to_1_stock_split_math_and_chronological_replay() -> None:
         assert after_second_buy.avg_price_usd == pytest.approx(30.30)
 
 
+def test_numeric_order_id_sorting_and_buy_before_sell_on_same_date() -> None:
+    """Order ID '9' must sort before '10', and BUY/REW before SELL on identical date & order_id."""
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        # Insert SELL with order_id "10" BEFORE BUY with order_id "9" on same day.
+        # Lexicographical sort ("10" < "9") would falsely oversell!
+        ledger.record_trade(
+            _make_trade(
+                order_id="10",
+                ticker="AAPL",
+                trade_date="2026-11-17",
+                trade_type="SELL",
+                shares=4.0,
+                price_usd=220.0,
+                gross_usd=880.0,
+                fee_usd=0.0,
+                total_usd=880.0,
+                gross_thb=29920.0,
+                fee_thb=0.0,
+                total_thb=29920.0,
+            )
+        )
+        ledger.record_trade(
+            _make_trade(
+                order_id="9",
+                ticker="AAPL",
+                trade_date="2026-11-17",
+                trade_type="BUY",
+                shares=10.0,
+                price_usd=200.0,
+                gross_usd=2000.0,
+                fee_usd=0.0,
+                total_usd=2000.0,
+                gross_thb=68000.0,
+                fee_thb=0.0,
+                total_thb=68000.0,
+            )
+        )
+
+        h = ledger.get_holding("AAPL")
+        assert h is not None
+        assert h.status == "Active"
+        assert h.current_shares == pytest.approx(6.0)
+        assert h.cost_usd == pytest.approx(1200.0)
+        assert h.avg_price_usd == pytest.approx(200.0)
+        # Realized P/L from selling 4 shares at $220 vs $200 basis = +$80
+        assert h.realized_pl_usd == pytest.approx(80.0)
+
+
+def test_realized_pl_usd_accumulates_across_partial_full_exit_and_rebuy() -> None:
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        # 1. BUY 10 @ $100 ($1,000 total)
+        ledger.record_trade(
+            _make_trade(
+                order_id="1",
+                ticker="MSFT",
+                trade_date="2026-01-10",
+                trade_type="BUY",
+                shares=10.0,
+                price_usd=100.0,
+                gross_usd=1000.0,
+                fee_usd=0.0,
+                total_usd=1000.0,
+                gross_thb=34000.0,
+                fee_thb=0.0,
+                total_thb=34000.0,
+            )
+        )
+        # 2. Partial SELL 4 @ $125 ($500 proceeds vs $400 basis -> +$100 realized)
+        ledger.record_trade(
+            _make_trade(
+                order_id="2",
+                ticker="MSFT",
+                trade_date="2026-02-10",
+                trade_type="SELL",
+                shares=4.0,
+                price_usd=125.0,
+                gross_usd=500.0,
+                fee_usd=0.0,
+                total_usd=500.0,
+                gross_thb=17000.0,
+                fee_thb=0.0,
+                total_thb=17000.0,
+            )
+        )
+        h1 = ledger.get_holding("MSFT")
+        assert h1 is not None
+        assert h1.realized_pl_usd == pytest.approx(100.0)
+
+        # 3. Full exit SELL 6 @ $90 ($540 proceeds vs $600 basis -> -$60 realized; cumulative +$40)
+        ledger.record_trade(
+            _make_trade(
+                order_id="3",
+                ticker="MSFT",
+                trade_date="2026-03-10",
+                trade_type="SELL",
+                shares=6.0,
+                price_usd=90.0,
+                gross_usd=540.0,
+                fee_usd=0.0,
+                total_usd=540.0,
+                gross_thb=18360.0,
+                fee_thb=0.0,
+                total_thb=18360.0,
+            )
+        )
+        h_closed = ledger.get_holding("MSFT")
+        assert h_closed is not None
+        assert h_closed.status == "Closed"
+        assert h_closed.current_shares == 0.0
+        assert h_closed.cost_usd == 0.0
+        # Realized P/L is preserved even when position is Closed!
+        assert h_closed.realized_pl_usd == pytest.approx(40.0)
+
+        # 4. Re-buy previously Closed ticker: BUY 5 @ $110 ($550)
+        ledger.record_trade(
+            _make_trade(
+                order_id="4",
+                ticker="MSFT",
+                trade_date="2026-04-10",
+                trade_type="BUY",
+                shares=5.0,
+                price_usd=110.0,
+                gross_usd=550.0,
+                fee_usd=0.0,
+                total_usd=550.0,
+                gross_thb=18700.0,
+                fee_thb=0.0,
+                total_thb=18700.0,
+            )
+        )
+        h_reopen = ledger.get_holding("MSFT")
+        assert h_reopen is not None
+        assert h_reopen.status == "Active"
+        assert h_reopen.current_shares == pytest.approx(5.0)
+        assert h_reopen.avg_price_usd == pytest.approx(110.0)
+        assert h_reopen.cost_usd == pytest.approx(550.0)
+        assert h_reopen.realized_pl_usd == pytest.approx(40.0)
+
+
+def test_monthly_snapshots_app_state_integrity_and_atomic_rename_ticker() -> None:
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        assert ledger.integrity_check() == "ok"
+
+        # app_state & FX cache
+        assert ledger.get_cached_usd_thb() is None
+        ledger.set_cached_usd_thb(33.825)
+        assert ledger.get_cached_usd_thb() == pytest.approx(33.825)
+        ledger.set_state("last_price_sync_at", "2026-11-28T16:45:00+07:00")
+        assert ledger.get_state("last_price_sync_at") == "2026-11-28T16:45:00+07:00"
+
+        # monthly_snapshots upsert + latest query
+        ledger.upsert_monthly_snapshot(
+            "2026-10",
+            cash_usd=120.50,
+            cumulative_dividends_usd=95.20,
+            usd_thb=33.50,
+            recorded_at="2026-10-31T08:00:00+07:00",
+        )
+        ledger.upsert_monthly_snapshot(
+            "2026-11",
+            cash_usd=306.14,
+            cumulative_dividends_usd=140.48,
+            usd_thb=33.70,
+            recorded_at="2026-11-30T08:00:00+07:00",
+        )
+        latest = ledger.get_latest_monthly_snapshot()
+        assert latest is not None
+        assert latest.statement_month == "2026-11"
+        assert latest.cash_usd == pytest.approx(306.14)
+        assert latest.cumulative_dividends_usd == pytest.approx(140.48)
+        assert len(ledger.get_monthly_snapshots()) == 2
+
+        # Atomic rename_ticker across trades, stock_splits, and holdings
+        ledger.record_trade(
+            _make_trade(
+                order_id="100",
+                ticker="FB",
+                trade_date="2026-01-10",
+                trade_type="BUY",
+                shares=2.0,
+                price_usd=300.0,
+                gross_usd=600.0,
+                fee_usd=0.0,
+                total_usd=600.0,
+                gross_thb=20400.0,
+                fee_thb=0.0,
+                total_thb=20400.0,
+            ),
+            asset_type="Individual Stock",
+        )
+        ledger.set_holding_notion_page_id("FB", "pg-fb-123")
+        ledger.record_split("FB", "2026-02-01", 2.0)
+
+        counts = ledger.rename_ticker("FB", "META")
+        assert counts == {"trades_moved": 1, "splits_moved": 1, "holdings_moved": 1}
+        assert ledger.get_holding("FB") is None
+        assert ledger.get_trades("FB") == []
+        assert ledger.get_splits("FB") == []
+
+        meta = ledger.get_holding("META")
+        assert meta is not None
+        assert meta.current_shares == pytest.approx(4.0)
+        assert meta.cost_usd == pytest.approx(600.0)
+        assert meta.notion_page_id == "pg-fb-123"
+        assert len(ledger.get_trades("META")) == 1
+        assert len(ledger.get_splits("META")) == 1
+
+
+

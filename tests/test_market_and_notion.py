@@ -444,9 +444,12 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             ticker="USD-CASH",
             asset_type="Cash",
             status="Active",
+            shares=100.0,
+            current_price=1.0,
             cost_usd=100.0,
             value_usd=100.0,
             value_thb=3370.0,
+            pl_pct=0.0,
         ),
         # Closed row -> MUST NEVER BE FETCHED, PATCHED, OR INCLUDED IN TOTALS!
         _notion_holding_page(
@@ -519,10 +522,10 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     assert set(fetched_tickers) == {"SCHG", "BRK.B", "SGOV", "MTS-GOLD"}
     assert captured_overrides == {"MTS-GOLD": "GC=F"}
     assert dry_res.updated_count == 3  # SCHG, SGOV, and MTS-GOLD would update
-    assert dry_res.unchanged_count == 1  # BRK.B diff-skipped
-    assert dry_res.non_us_active_count == 4
-    assert dry_res.active_holdings_count == 8  # 4 live-priced + 4 non-priced active (Closed NVDA excluded)
-    assert len(dry_res.skipped_ineligible_tickers) == 5
+    assert dry_res.unchanged_count == 2  # BRK.B + USD-CASH diff-skipped (matching FX 33.70)
+    assert dry_res.non_us_active_count == 3  # MF, DR, Crypto
+    assert dry_res.active_holdings_count == 8  # 4 live-priced + 1 Cash + 3 non-priced active (Closed NVDA excluded)
+    assert len(dry_res.skipped_ineligible_tickers) == 4  # MF, DR, Crypto, Closed NVDA
     assert dry_res.kpi_updated_count == 4
 
     # Now verify LIVE run patches SCHG, SGOV, MTS-GOLD, and the 4 KPI cards (never BRK.B or non-priced/Closed)
@@ -1159,7 +1162,12 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
             return [StockSplitEvent(ticker="SNDK", yahoo_ticker="SNDK", split_date="2026-11-20", ratio=8.0)]
         return []
 
-    # 1. Dry-run: computes 0.3249232 shares & new avg price, but makes ZERO SQLite/Notion writes
+    refresh_calls: list[dict[str, Any]] = []
+
+    def _fake_refresher(_cfg: Any, **kwargs: Any) -> None:
+        refresh_calls.append(kwargs)
+
+    # 1. Dry-run: computes 0.3249232 shares & new avg price, but makes ZERO SQLite/Notion writes or price refresh
     http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
     with NotionSyncClient("ntn_secret", client=http_dry, sleep_fn=lambda _: None) as notion:
         dry_res = run_sync_splits(
@@ -1167,9 +1175,12 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
             dry_run=True,
             notion_client=notion,
             splits_fetcher=_fake_splits_fetcher,
+            price_refresher=_fake_refresher,
         )
 
     assert recorded_writes == []
+    assert refresh_calls == []
+    assert dry_res.price_refresh_triggered is False
     assert dry_res.tickers_checked == 1
     assert len(dry_res.new_splits) == 1
     assert dry_res.new_splits[0].new_shares == pytest.approx(post_shares)
@@ -1183,7 +1194,8 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
         assert h_before is not None
         assert h_before.current_shares == pytest.approx(0.0406154)
 
-    # 2. Live run: saves stock_splits, updates SQLite holding, and PATCHes ONLY Current Shares + Avg Price USD
+    # 2. Live run: saves stock_splits, updates SQLite holding, PATCHes Current Shares + Avg Price USD,
+    #    and auto-triggers live price + KPI refresh with force=True!
     http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
     with NotionSyncClient("ntn_secret", client=http_live, sleep_fn=lambda _: None) as notion:
         live_res = run_sync_splits(
@@ -1191,10 +1203,16 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
             dry_run=False,
             notion_client=notion,
             splits_fetcher=_fake_splits_fetcher,
+            price_refresher=_fake_refresher,
         )
 
     assert len(live_res.new_splits) == 1
     assert live_res.notion_updated_count == 1
+    assert live_res.price_refresh_triggered is True
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["force"] is True
+    assert refresh_calls[0]["dry_run"] is False
+
     assert len(recorded_writes) == 1
     method, path, body = recorded_writes[0]
     assert method == "PATCH"
@@ -1213,8 +1231,9 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
         assert h_after.cost_usd == pytest.approx(10.00)
         assert h_after.cost_thb == pytest.approx(340.00)
 
-    # 3. Re-running live split sync is a clean no-op (already recorded in stock_splits)
+    # 3. Re-running live split sync is a clean no-op (already recorded in stock_splits) -> no refresh
     recorded_writes.clear()
+    refresh_calls.clear()
     http_again = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
     with NotionSyncClient("ntn_secret", client=http_again, sleep_fn=lambda _: None) as notion:
         again_res = run_sync_splits(
@@ -1222,12 +1241,470 @@ def test_sync_splits_applies_sndk_8_to_1_and_patches_notion_and_respects_dry_run
             dry_run=False,
             notion_client=notion,
             splits_fetcher=_fake_splits_fetcher,
+            price_refresher=_fake_refresher,
         )
     assert again_res.new_splits == []
     assert again_res.notion_updated_count == 0
+    assert again_res.price_refresh_triggered is False
+    assert refresh_calls == []
     assert recorded_writes == []
 
     summary = format_split_sync_summary(live_res)
     assert "SNDK" in summary
     assert "0.3249232" in summary
+
+
+# ---------------------------------------------------------------------------
+# 6. v2.0 Tests: Cash FX live update, Closed->Active re-buy, FX fallback + KPI #4 warning,
+#    summary.json output, and auto price refresh after sync_trades
+# ---------------------------------------------------------------------------
+
+
+def test_sync_prices_live_updates_active_cash_fx_without_querying_yfinance(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-cash",
+            ticker="USD-CASH",
+            asset_type="Cash",
+            status="Active",
+            shares=306.14,
+            current_price=1.0,
+            cost_usd=306.14,
+            value_usd=306.14,
+            value_thb=10000.0,  # Stale FX -> must update to 306.14 * 34.50 = 10561.83
+            pl_pct=0.0,
+        )
+    ]
+    kpi_pages = [
+        _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$0.00", "Cost $0.00"),
+        _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿0", "FX 0.00 THB/USD"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$0.00 (+0.00%)", "+฿0 · 0 active holdings"),
+        _notion_kpi_page(4, "kpi-4", "Sync Status", "Offline", "Today +$0.00 (+0.00%)"),
+    ]
+
+    fetched_tickers: list[str] = []
+    recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-kpi/query":
+            return httpx.Response(200, json={"results": kpi_pages, "has_more": False})
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_writes.append((request.method, request.url.path, body))
+        return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+
+    def _fake_fetcher(tickers: Any) -> MarketSnapshot:
+        fetched_tickers.extend(list(tickers))
+        return MarketSnapshot(usd_thb=34.50, quotes={})
+
+    fixed_now = datetime(2026, 11, 27, 22, 45, 0, tzinfo=ICT_TZ)
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=True,
+            notion_client=notion,
+            market_fetcher=_fake_fetcher,
+            now_ict=fixed_now,
+        )
+
+    # USD-CASH must NOT be sent to yfinance
+    assert fetched_tickers == []
+    assert res.updated_count == 1
+    cash_patch = next(body["properties"] for _, path, body in recorded_writes if path == "/v1/pages/pg-cash")
+    assert cash_patch["Value (฿)"]["number"] == pytest.approx(round(306.14 * 34.50, 2))
+    assert "P/L ($)" not in cash_patch
+
+    # Also verify summary.json was written on live run
+    summary_file = tmp_path / "summary.json"
+    assert summary_file.exists()
+    summary_data = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert summary_data["usd_thb"] == pytest.approx(34.50)
+    assert summary_data["total_value_usd"] == pytest.approx(306.14)
+    assert summary_data["synced_at_ict"] == "2026-11-27T22:45:00+07:00"
+    assert summary_data["active_holdings"][0]["ticker"] == "USD-CASH"
+
+
+def test_fx_cache_fallback_warning_and_kpi_card_4_warning_indicator(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    # 1. Direct market_data fallback test: USDTHB=X missing -> uses fallback_usd_thb + WARNING
+    def _download_missing_fx(**_kwargs: Any) -> pd.DataFrame:
+        columns = pd.MultiIndex.from_tuples([("SCHG", "Close")])
+        return pd.DataFrame([[34.0], [35.0]], columns=columns)
+
+    with caplog.at_level(logging.WARNING, logger="src.market_data"):
+        snap = fetch_market_data(
+            ["SCHG"],
+            downloader=_download_missing_fx,
+            fallback_usd_thb=33.85,
+        )
+    assert snap.usd_thb == pytest.approx(33.85)
+    assert snap.used_fallback_fx is True
+    assert any("cached USD/THB" in rec.message for rec in caplog.records)
+
+    # 2. End-to-end sync_prices: first caches live FX in SQLite, then falls back & flags KPI Card #4
+    cfg = _make_config(tmp_path)
+    with Ledger(cfg.db_path, include_fees_in_cost=True) as ledger:
+        ledger.set_cached_usd_thb(33.85)
+
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-schg",
+            ticker="SCHG",
+            asset_type="Equity ETF",
+            status="Active",
+            shares=10.0,
+            cost_usd=300.0,
+            current_price=35.0,
+            value_usd=350.0,
+            value_thb=round(350.0 * 33.85, 2),
+            pl_pct=round(50.0 / 300.0, 6),
+            daily_pct=0.0,
+        )
+    ]
+    kpi_pages = [
+        _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$350.00", "Cost $300.00"),
+        _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿11,848", "FX 33.85 THB/USD"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$50.00 (+16.67%)", "+฿1,692 · 1 active holdings"),
+        _notion_kpi_page(4, "kpi-4", "Sync Status", "Live · 21:00 ICT", "Today +$0.00 (+0.00%)"),
+    ]
+    recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
+    seen_fallback: list[float | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-kpi/query":
+            return httpx.Response(200, json={"results": kpi_pages, "has_more": False})
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_writes.append((request.method, request.url.path, body))
+        return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+
+    def _fallback_market_fetcher(
+        tickers: Any,
+        *,
+        fallback_usd_thb: float | None = None,
+    ) -> MarketSnapshot:
+        seen_fallback.append(fallback_usd_thb)
+        assert fallback_usd_thb is not None
+        return MarketSnapshot(
+            usd_thb=fallback_usd_thb,
+            quotes={"SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=35.0, daily_change_pct=0.0)},
+            used_fallback_fx=True,
+        )
+
+    fixed_now = datetime(2026, 11, 27, 22, 45, 0, tzinfo=ICT_TZ)
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=False,  # Even without --force and 0 holdings changed, fallback warning MUST update KPI #4
+            notion_client=notion,
+            market_fetcher=_fallback_market_fetcher,
+            now_ict=fixed_now,
+        )
+
+    assert seen_fallback == [pytest.approx(33.85)]
+    assert res.used_fallback_fx is True
+    kpi4_patch = next(body["properties"] for _, path, body in recorded_writes if path == "/v1/pages/kpi-4")
+    detail_text = kpi4_patch["Detail"]["rich_text"][0]["text"]["content"]
+    assert "⚠️ Check cron.log" in detail_text
+
+
+def test_rebuy_previously_closed_ticker_reactivates_existing_notion_row_without_duplicate(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path)
+    with Ledger(cfg.db_path, include_fees_in_cost=True) as ledger:
+        # 1. BUY 5 NVDA -> 2. 100% SELL 5 NVDA (Closed) -> 3. BUY 2 NVDA again (Active!)
+        ledger.record_trade(
+            TradeRecord(
+                order_id="1001",
+                ticker="NVDA",
+                trade_date="2026-01-10",
+                trade_type="BUY",
+                shares=5.0,
+                price_usd=120.0,
+                gross_usd=600.0,
+                fee_usd=0.0,
+                total_usd=600.0,
+                gross_thb=20400.0,
+                total_thb=20400.0,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+        ledger.record_trade(
+            TradeRecord(
+                order_id="1002",
+                ticker="NVDA",
+                trade_date="2026-02-10",
+                trade_type="SELL",
+                shares=5.0,
+                price_usd=140.0,
+                gross_usd=700.0,
+                fee_usd=0.0,
+                total_usd=700.0,
+                gross_thb=23800.0,
+                total_thb=23800.0,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+        assert ledger.get_holding("NVDA").status == "Closed"  # type: ignore[union-attr]
+
+        ledger.record_trade(
+            TradeRecord(
+                order_id="1003",
+                ticker="NVDA",
+                trade_date="2026-03-10",
+                trade_type="BUY",
+                shares=2.0,
+                price_usd=130.0,
+                gross_usd=260.0,
+                fee_usd=0.0,
+                total_usd=260.0,
+                gross_thb=8840.0,
+                total_thb=8840.0,
+                fee_thb=0.0,
+                fx_rate_at_buy=34.0,
+            )
+        )
+        nvda_holding = ledger.get_holding("NVDA")
+        assert nvda_holding is not None
+        assert nvda_holding.status == "Active"
+        assert nvda_holding.current_shares == pytest.approx(2.0)
+        assert nvda_holding.realized_pl_usd == pytest.approx(100.0)
+
+        # Existing Notion row is currently Closed with 0 shares (from the earlier exit)
+        existing_holdings = [
+            _notion_holding_page(
+                page_id="pg-nvda-existing",
+                ticker="NVDA",
+                asset_type="Individual Stock",
+                status="Closed",
+                shares=0.0,
+                avg_price=0.0,
+                cost_usd=0.0,
+            )
+        ]
+        writes: list[tuple[str, str, dict[str, Any]]] = []
+        trade_seq = {"n": 0}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/databases/db-holdings/query":
+                return httpx.Response(200, json={"results": existing_holdings, "has_more": False})
+            if request.url.path == "/v1/databases/db-trades/query":
+                return httpx.Response(200, json={"results": [], "has_more": False})
+            body = json.loads(request.content.decode("utf-8"))
+            writes.append((request.method, request.url.path, body))
+            trade_seq["n"] += 1
+            return httpx.Response(200, json={"id": f"tr-{trade_seq['n']}"})
+
+        http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+        with NotionSyncClient("ntn_secret", client=http, sleep_fn=lambda _: None) as notion:
+            stats = sync_ledger_to_notion(ledger, cfg, notion, dry_run=False)
+
+        # Must PATCH existing pg-nvda-existing back to Active, with ZERO new holdings created!
+        assert stats.holdings_created == 0
+        assert stats.holdings_updated == 1
+        holding_posts = [
+            b for m, p, b in writes if m == "POST" and p == "/v1/pages" and b["parent"]["database_id"] == "db-holdings"
+        ]
+        assert holding_posts == []
+
+        nvda_patch = next(b["properties"] for m, p, b in writes if m == "PATCH" and p == "/v1/pages/pg-nvda-existing")
+        assert nvda_patch["Status"]["select"]["name"] == "Active"
+        assert nvda_patch["Current Shares"]["number"] == pytest.approx(2.0)
+        assert nvda_patch["Avg Price USD"]["number"] == pytest.approx(130.0)
+        assert nvda_patch["Cost ($)"]["number"] == pytest.approx(260.0)
+        # Internal SQLite-only accounting fields must NEVER leak into Notion payload
+        assert "realized_pl_usd" not in nvda_patch
+        assert "Cost (฿)" not in nvda_patch
+
+
+def test_sync_trades_auto_refreshes_prices_on_live_notion_sync_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from email.message import EmailMessage
+
+    from src.gmail_client import GmailClient
+    from src.sync_trades import run_sync_trades
+
+    cfg = _make_config(tmp_path)
+    cfg = Config(
+        db_path=cfg.db_path,
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        notion_trades_db_id="db-trades",
+        notion_history_db_id="db-history",
+        notion_kpi_db_id="db-kpi",
+        gmail_address="user@gmail.com",
+        gmail_app_password="app-pass",
+    )
+
+    msg = EmailMessage()
+    msg["From"] = "no-reply@dime.co.th"
+    msg["To"] = "investor@gmail.com"
+    msg["Message-ID"] = "<msg-auto-refresh@dime.co.th>"
+    msg["Date"] = "Tue, 17 Nov 2026 10:00:00 +0700"
+    msg["Subject"] = "KKP Dime! Confirmation Note - 17/11/2026"
+    msg.set_content("Trade confirmation")
+    msg.add_attachment(b"PDF_ONE", maintype="application", subtype="pdf", filename="trade.pdf")
+    raw_bytes = msg.as_bytes()
+
+    class _MiniIMAP:
+        def login(self, u: str, p: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"ok"])
+
+        def select(self, m: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
+            return ("OK", [b"1"])
+
+        def search(self, _c: str | None, *_k: str) -> tuple[str, list[bytes]]:
+            return ("OK", [b"1"])
+
+        def fetch(self, _n: bytes, parts: str) -> tuple[str, list[Any]]:
+            if "HEADER.FIELDS" in parts:
+                hdr = raw_bytes.split(b"\r\n\r\n", 1)[0]
+                return ("OK", [(b"1 (BODY[HEADER.FIELDS])", hdr), b")"])
+            return ("OK", [(b"1 (RFC822)", raw_bytes), b")"])
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return ("BYE", [b"bye"])
+
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_text",
+        lambda _data, password=None: (
+            "Order History\n"
+            "013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05\n"
+            "[ARCX] 4,952.24 8.10 0.00 4,960.33\n"
+        ),
+    )
+
+    existing_holdings = [
+        _notion_holding_page(
+            page_id="pg-schg",
+            ticker="SCHG",
+            asset_type="Equity ETF",
+            status="Active",
+            shares=0.0,
+            avg_price=0.0,
+            cost_usd=0.0,
+        )
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": existing_holdings, "has_more": False})
+        if request.url.path == "/v1/databases/db-trades/query":
+            return httpx.Response(200, json={"results": [], "has_more": False})
+        return httpx.Response(200, json={"id": "pg-created-1"})
+
+    refresh_calls: list[dict[str, Any]] = []
+
+    def _fake_refresher(_cfg: Any, **kwargs: Any) -> None:
+        refresh_calls.append(kwargs)
+
+    # 1. Dry-run -> MUST NOT trigger price refresh
+    http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: _MiniIMAP()) as gmail,
+        NotionSyncClient("ntn_test", client=http_dry, sleep_fn=lambda _: None) as notion,
+    ):
+        r_dry = run_sync_trades(
+            cfg,
+            dry_run=True,
+            sync_notion=True,
+            gmail_client=gmail,
+            notion_client=notion,
+            price_refresher=_fake_refresher,
+        )
+    assert r_dry.price_refresh_triggered is False
+    assert refresh_calls == []
+
+    # 2. Live run with >= 1 synced trade -> MUST auto-trigger price refresh with force=True
+    http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: _MiniIMAP()) as gmail,
+        NotionSyncClient("ntn_test", client=http_live, sleep_fn=lambda _: None) as notion,
+    ):
+        r_live = run_sync_trades(
+            cfg,
+            dry_run=False,
+            sync_notion=True,
+            gmail_client=gmail,
+            notion_client=notion,
+            price_refresher=_fake_refresher,
+        )
+    assert r_live.price_refresh_triggered is True
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["force"] is True
+    assert refresh_calls[0]["dry_run"] is False
+
+
+def test_kpi_card_4_appends_warning_on_live_sync_error(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-schg",
+            ticker="SCHG",
+            asset_type="Equity ETF",
+            status="Active",
+            shares=10.0,
+            cost_usd=300.0,
+            current_price=30.0,
+            value_usd=300.0,
+            value_thb=10000.0,
+        )
+    ]
+    kpi_pages = [
+        _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$300.00", "Cost $300.00"),
+        _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿10,000", "FX 33.70 THB/USD"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$0.00 (+0.00%)", "+฿0 · 1 active holdings"),
+        _notion_kpi_page(4, "kpi-4", "Sync Status", "Live · 21:00 ICT", "Today +$0.00 (+0.00%)"),
+    ]
+    kpi4_patches: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-kpi/query":
+            return httpx.Response(200, json={"results": kpi_pages, "has_more": False})
+        if request.url.path == "/v1/pages/pg-schg":
+            return httpx.Response(500, json={"message": "Internal Notion error"})
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/v1/pages/kpi-4":
+            kpi4_patches.append(body["properties"])
+        return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+
+    fixed_now = datetime(2026, 11, 27, 22, 45, 0, tzinfo=ICT_TZ)
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=True,
+            notion_client=notion,
+            market_fetcher=lambda _t: MarketSnapshot(
+                usd_thb=33.70,
+                quotes={"SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294)},
+            ),
+            now_ict=fixed_now,
+        )
+
+    assert len(res.errors) == 1
+    assert len(kpi4_patches) == 1
+    detail_text = kpi4_patches[0]["Detail"]["rich_text"][0]["text"]["content"]
+    assert "⚠️ Check cron.log" in detail_text
+
+
 

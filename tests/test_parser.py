@@ -220,3 +220,76 @@ def test_parse_monthly_statement_pages_extracts_mutual_funds_and_offshore_holdin
     assert "FAKE" not in by_ticker
 
 
+def test_parse_confirmation_extracts_effective_date_and_falls_back_to_settlement() -> None:
+    with_effective = (
+        "KKP Dime! Securities Co., Ltd.\n"
+        "Confirmation Note\n"
+        "Effective Date: 16/11/2026\n"
+        "Settlement Date: 17/11/2026\n"
+        "Order History\n"
+        "013156 17/11/2026 BUY SCHG 4.4193257 33.22 USD 146.81 0.24 0.00 147.05\n"
+        "[ARCX] 4,952.24 8.10 0.00 4,960.33\n"
+    )
+    trades_eff = parse_confirmation_text(with_effective)
+    assert len(trades_eff) == 1
+    # Uses Effective Date (2026-11-16) instead of T+1 Settlement Date (2026-11-17)
+    assert trades_eff[0].trade_date == "2026-11-16"
+
+    # Without Effective Date -> falls back to row Settlement Date (2026-11-17)
+    trades_fallback = parse_confirmation_text(SAMPLE_DIMEBUY_SCHG)
+    assert len(trades_fallback) == 1
+    assert trades_fallback[0].trade_date == "2026-11-17"
+
+
+def test_parse_same_pdf_partial_fills_disambiguates_duplicate_order_id_and_persists_all() -> None:
+    from src.ledger import Ledger
+
+    partial_fills_text = (
+        "Confirmation Note\n"
+        "Effective Date: 18/11/2026\n"
+        "Order History\n"
+        "013900 19/11/2026 BUY NVDA 1.0000000 140.00 USD 140.00 0.20 0.00 140.20\n"
+        "[NASDAQ] 4,760.00 6.80 0.00 4,766.80\n"
+        "013900 19/11/2026 BUY NVDA 1.5000000 140.50 USD 210.75 0.30 0.00 211.05\n"
+        "[NASDAQ] 7,165.50 10.20 0.00 7,175.70\n"
+        "013900 19/11/2026 BUY NVDA 0.5000000 141.00 USD 70.50 0.10 0.00 70.60\n"
+        "[NASDAQ] 2,397.00 3.40 0.00 2,400.40\n"
+    )
+    trades = parse_confirmation_text(partial_fills_text)
+    assert [t.order_id for t in trades] == ["013900", "013900#2", "013900#3"]
+    assert all(t.trade_date == "2026-11-18" for t in trades)
+
+    # All 3 fills MUST persist cleanly in SQLite without INSERT OR IGNORE dropping fills #2/#3
+    with Ledger(":memory:", include_fees_in_cost=True) as ledger:
+        for t in trades:
+            assert ledger.record_trade(t) is True
+        h = ledger.get_holding("NVDA")
+        assert h is not None
+        assert h.current_shares == pytest.approx(3.0)
+        assert h.cost_usd == pytest.approx(140.20 + 211.05 + 70.60)
+        assert h.cost_thb == pytest.approx(4766.80 + 7175.70 + 2400.40)
+
+
+def test_parse_monthly_statement_page3_cash_and_dividends_including_faux_bold() -> None:
+    from src.dime_parser import parse_monthly_statement_pages
+
+    pages = [
+        "KKP Dime! Monthly Statement\nPeriod: Nov 2026\nUSD/THB: 33.70\n",
+        "Mutual Fund Portfolio\n",
+        # Page 3: Offshore Securities Account Monthly Statement with faux-bold doubled tokens
+        (
+            "Offshore Securities Account Monthly Statement\n"
+            "CCaasshh BBaallaannccee 330066..1144 UUSSDD\n"
+            "CCuummuullaattiivvee DDiivviiddeennddss 114400..4488 UUSSDD\n"
+        ),
+        "Thai Equities\n",
+        "Offshore Securities Portfolio\n",
+    ]
+    parsed = parse_monthly_statement_pages(pages)
+    assert parsed.page_count == 5
+    assert parsed.statement_month == "2026-11"
+    assert parsed.cash_usd == pytest.approx(306.14)
+    assert parsed.cumulative_dividends_usd == pytest.approx(140.48)
+
+
+

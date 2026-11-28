@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS holdings (
   cost_thb REAL NOT NULL DEFAULT 0,
   avg_price_usd REAL NOT NULL DEFAULT 0,
   avg_buy_fx REAL NOT NULL DEFAULT 0,
+  realized_pl_usd REAL NOT NULL DEFAULT 0,
   notion_page_id TEXT
 );
 
@@ -59,7 +61,34 @@ CREATE TABLE IF NOT EXISTS stock_splits (
   ratio REAL NOT NULL,
   PRIMARY KEY (ticker, split_date)
 );
+
+CREATE TABLE IF NOT EXISTS monthly_snapshots (
+  statement_month TEXT PRIMARY KEY,
+  cash_usd REAL NOT NULL DEFAULT 0,
+  cumulative_dividends_usd REAL NOT NULL DEFAULT 0,
+  usd_thb REAL,
+  recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
+
+_ORDER_ID_INT_RE = re.compile(r"^\s*(\d+)")
+_TRADE_TYPE_PRIORITY: dict[str, int] = {
+    "BUY": 0,
+    "REW": 1,
+    "SELL": 2,
+    "DIVIDEND": 3,
+}
+
+
+def _order_id_sort_int(order_id: str) -> int:
+    match = _ORDER_ID_INT_RE.match(order_id)
+    return int(match.group(1)) if match else 0
 
 
 @dataclass(frozen=True)
@@ -96,6 +125,7 @@ class HoldingRecord:
     avg_price_usd: float
     avg_buy_fx: float
     notion_page_id: str | None = None
+    realized_pl_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -105,6 +135,17 @@ class StockSplitRecord:
     ticker: str
     split_date: str  # YYYY-MM-DD
     ratio: float  # e.g., 8.0 for an 8:1 forward split
+
+
+@dataclass(frozen=True)
+class MonthlySnapshotRecord:
+    """Monthly Statement USD cash & cumulative dividends snapshot stored in SQLite."""
+
+    statement_month: str  # YYYY-MM
+    cash_usd: float
+    cumulative_dividends_usd: float
+    usd_thb: float | None
+    recorded_at: str
 
 
 @dataclass(frozen=True)
@@ -251,12 +292,27 @@ class Ledger:
         with self.conn:
             self.conn.executescript(SCHEMA_SQL)
             # Ensure gross_thb exists on older local DBs created prior to adding gross_thb
-            cols = {
+            trade_cols = {
                 row["name"]
                 for row in self.conn.execute("PRAGMA table_info(trades)").fetchall()
             }
-            if "gross_thb" not in cols:
+            if "gross_thb" not in trade_cols:
                 self.conn.execute("ALTER TABLE trades ADD COLUMN gross_thb REAL NOT NULL DEFAULT 0")
+
+            # Ensure realized_pl_usd exists on older local DBs created prior to v2.0
+            holding_cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(holdings)").fetchall()
+            }
+            if "realized_pl_usd" not in holding_cols:
+                self.conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN realized_pl_usd REAL NOT NULL DEFAULT 0"
+                )
+
+    def integrity_check(self) -> str:
+        """Run ``PRAGMA integrity_check`` and return the status string (``'ok'`` when healthy)."""
+        row = self.conn.execute("PRAGMA integrity_check").fetchone()
+        return str(row[0]) if row else "error"
 
     def close(self) -> None:
         self.conn.close()
@@ -474,7 +530,15 @@ class Ledger:
             SELECT *
             FROM trades
             WHERE ticker = ?
-            ORDER BY trade_date ASC, order_id ASC
+            ORDER BY trade_date ASC,
+                     CAST(order_id AS INTEGER) ASC,
+                     order_id ASC,
+                     CASE UPPER(trade_type)
+                         WHEN 'BUY' THEN 0
+                         WHEN 'REW' THEN 1
+                         WHEN 'SELL' THEN 2
+                         ELSE 3
+                     END ASC
             """,
             (clean_ticker,),
         ).fetchall()
@@ -492,14 +556,29 @@ class Ledger:
             (clean_ticker,),
         ).fetchall()
 
-        # Merge trades and splits chronologically: (event_date, priority, order_key, kind, row)
-        # priority=0 for SPLIT so ex-date splits adjust pre-split shares before same-day trades
-        timeline: list[tuple[str, int, str, str, sqlite3.Row]] = []
+        # Merge trades and splits chronologically:
+        # (event_date, kind_prio, numeric_order_id, tx_type_prio, order_id_str, kind, row)
+        # - kind_prio=0 for SPLIT so ex-date splits adjust pre-split shares before same-day trades
+        # - For trades on the same date, numeric CAST(order_id AS INTEGER) ASC, with BUY/REW before SELL
+        #   on identical date & order_id.
+        timeline: list[tuple[str, int, int, int, str, str, sqlite3.Row]] = []
         for srow in split_rows:
-            timeline.append((str(srow["split_date"]), 0, "", "SPLIT", srow))
+            timeline.append((str(srow["split_date"]), 0, 0, 0, "", "SPLIT", srow))
         for trow in trade_rows:
-            timeline.append((str(trow["trade_date"]), 1, str(trow["order_id"]), "TRADE", trow))
-        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+            oid = str(trow["order_id"])
+            ttype = str(trow["trade_type"]).upper()
+            timeline.append(
+                (
+                    str(trow["trade_date"]),
+                    1,
+                    _order_id_sort_int(oid),
+                    _TRADE_TYPE_PRIORITY.get(ttype, 3),
+                    oid,
+                    "TRADE",
+                    trow,
+                )
+            )
+        timeline.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
 
         existing = self.conn.execute(
             "SELECT asset_type, notion_page_id FROM holdings WHERE ticker = ?",
@@ -513,9 +592,10 @@ class Ledger:
         cost_thb = 0.0
         avg_price_usd = 0.0
         avg_buy_fx = 0.0
+        realized_pl_usd = 0.0
         status = "Active"
 
-        for _event_date, _prio, _order_key, kind, row in timeline:
+        for _event_date, _kp, _oid_int, _tp, _oid_str, kind, row in timeline:
             if kind == "SPLIT":
                 ratio = float(row["ratio"])
                 if ratio > 0 and current_shares > FULL_EXIT_EPSILON:
@@ -549,6 +629,14 @@ class Ledger:
                 status = "Active"
 
             elif trade_type == "SELL":
+                sell_proceeds_usd = (
+                    float(row["total_usd"])
+                    if self.include_fees_in_cost
+                    else float(row["gross_usd"])
+                )
+                basis_sold_usd = min(shares, max(current_shares, 0.0)) * avg_price_usd
+                realized_pl_usd += sell_proceeds_usd - basis_sold_usd
+
                 cost_usd -= shares * avg_price_usd
                 cost_thb -= shares * avg_price_usd * avg_buy_fx
                 current_shares -= shares
@@ -586,9 +674,10 @@ class Ledger:
                     cost_thb,
                     avg_price_usd,
                     avg_buy_fx,
+                    realized_pl_usd,
                     notion_page_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ticker) DO UPDATE SET
                     asset_type = COALESCE(holdings.asset_type, excluded.asset_type),
                     status = excluded.status,
@@ -596,7 +685,8 @@ class Ledger:
                     cost_usd = excluded.cost_usd,
                     cost_thb = excluded.cost_thb,
                     avg_price_usd = excluded.avg_price_usd,
-                    avg_buy_fx = excluded.avg_buy_fx
+                    avg_buy_fx = excluded.avg_buy_fx,
+                    realized_pl_usd = excluded.realized_pl_usd
                 """,
                 (
                     clean_ticker,
@@ -607,6 +697,7 @@ class Ledger:
                     cost_thb,
                     avg_price_usd,
                     avg_buy_fx,
+                    realized_pl_usd,
                     notion_page_id,
                 ),
             )
@@ -642,6 +733,7 @@ class Ledger:
             avg_price_usd=float(row["avg_price_usd"]),
             avg_buy_fx=float(row["avg_buy_fx"]),
             notion_page_id=row["notion_page_id"],
+            realized_pl_usd=float(row["realized_pl_usd"] or 0.0),
         )
 
     def get_all_holdings(self, *, status: str | None = None) -> list[HoldingRecord]:
@@ -664,6 +756,7 @@ class Ledger:
                 avg_price_usd=float(row["avg_price_usd"]),
                 avg_buy_fx=float(row["avg_buy_fx"]),
                 notion_page_id=row["notion_page_id"],
+                realized_pl_usd=float(row["realized_pl_usd"] or 0.0),
             )
             for row in rows
         ]
@@ -674,13 +767,13 @@ class Ledger:
                 """
                 SELECT * FROM trades
                 WHERE ticker = ?
-                ORDER BY trade_date ASC, order_id ASC
+                ORDER BY trade_date ASC, CAST(order_id AS INTEGER) ASC, order_id ASC
                 """,
                 (ticker.strip().upper(),),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT * FROM trades ORDER BY trade_date ASC, order_id ASC, ticker ASC"
+                "SELECT * FROM trades ORDER BY trade_date ASC, CAST(order_id AS INTEGER) ASC, order_id ASC, ticker ASC"
             ).fetchall()
 
         return [
@@ -723,7 +816,7 @@ class Ledger:
             """
             SELECT * FROM trades
             WHERE notion_page_id IS NULL OR notion_page_id = ''
-            ORDER BY trade_date ASC, order_id ASC, ticker ASC
+            ORDER BY trade_date ASC, CAST(order_id AS INTEGER) ASC, order_id ASC, ticker ASC
             """
         ).fetchall()
         return [
@@ -746,4 +839,175 @@ class Ledger:
             )
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Monthly snapshots (USD cash & cumulative dividends)
+    # ------------------------------------------------------------------
+
+    def upsert_monthly_snapshot(
+        self,
+        statement_month: str,
+        *,
+        cash_usd: float,
+        cumulative_dividends_usd: float,
+        usd_thb: float | None = None,
+        recorded_at: str | None = None,
+    ) -> MonthlySnapshotRecord:
+        clean_month = statement_month.strip()
+        ts = recorded_at or datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO monthly_snapshots (
+                    statement_month, cash_usd, cumulative_dividends_usd, usd_thb, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(statement_month) DO UPDATE SET
+                    cash_usd = excluded.cash_usd,
+                    cumulative_dividends_usd = excluded.cumulative_dividends_usd,
+                    usd_thb = COALESCE(excluded.usd_thb, monthly_snapshots.usd_thb),
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    clean_month,
+                    float(cash_usd),
+                    float(cumulative_dividends_usd),
+                    float(usd_thb) if usd_thb is not None else None,
+                    ts,
+                ),
+            )
+        return MonthlySnapshotRecord(
+            statement_month=clean_month,
+            cash_usd=float(cash_usd),
+            cumulative_dividends_usd=float(cumulative_dividends_usd),
+            usd_thb=float(usd_thb) if usd_thb is not None else None,
+            recorded_at=ts,
+        )
+
+    def get_monthly_snapshots(self) -> list[MonthlySnapshotRecord]:
+        rows = self.conn.execute(
+            """
+            SELECT statement_month, cash_usd, cumulative_dividends_usd, usd_thb, recorded_at
+            FROM monthly_snapshots
+            ORDER BY statement_month ASC
+            """
+        ).fetchall()
+        return [
+            MonthlySnapshotRecord(
+                statement_month=str(r["statement_month"]),
+                cash_usd=float(r["cash_usd"]),
+                cumulative_dividends_usd=float(r["cumulative_dividends_usd"]),
+                usd_thb=float(r["usd_thb"]) if r["usd_thb"] is not None else None,
+                recorded_at=str(r["recorded_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_latest_monthly_snapshot(self) -> MonthlySnapshotRecord | None:
+        snapshots = self.get_monthly_snapshots()
+        return snapshots[-1] if snapshots else None
+
+    # ------------------------------------------------------------------
+    # Key-value app_state (cached FX rate, last sync timestamp, etc.)
+    # ------------------------------------------------------------------
+
+    def set_state(self, key: str, value: str, *, updated_at: str | None = None) -> None:
+        ts = updated_at or datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO app_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key.strip(), str(value), ts),
+            )
+
+    def get_state(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM app_state WHERE key = ?",
+            (key.strip(),),
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def get_cached_usd_thb(self) -> float | None:
+        raw = self.get_state("last_usd_thb")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            return val if val > 0 else None
+        except ValueError:
+            return None
+
+    def set_cached_usd_thb(self, rate: float) -> None:
+        if rate > 0:
+            self.set_state("last_usd_thb", f"{float(rate):.6f}")
+
+    # ------------------------------------------------------------------
+    # Atomic ticker rename
+    # ------------------------------------------------------------------
+
+    def rename_ticker(self, old_ticker: str, new_ticker: str) -> dict[str, int]:
+        """Atomically migrate ``old_ticker`` -> ``new_ticker`` across trades, splits, and holdings."""
+        old_clean = old_ticker.strip().upper()
+        new_clean = new_ticker.strip().upper()
+        if not old_clean or not new_clean:
+            raise ValueError("Both old_ticker and new_ticker must be non-empty.")
+        if old_clean == new_clean:
+            raise ValueError(f"Old and new ticker are identical ({old_clean}).")
+
+        with self.conn:
+            old_holding = self.conn.execute(
+                "SELECT asset_type, notion_page_id FROM holdings WHERE ticker = ?",
+                (old_clean,),
+            ).fetchone()
+            new_holding = self.conn.execute(
+                "SELECT asset_type, notion_page_id FROM holdings WHERE ticker = ?",
+                (new_clean,),
+            ).fetchone()
+
+            trades_cursor = self.conn.execute(
+                "UPDATE OR IGNORE trades SET ticker = ? WHERE ticker = ?",
+                (new_clean, old_clean),
+            )
+            trades_moved = trades_cursor.rowcount
+            self.conn.execute("DELETE FROM trades WHERE ticker = ?", (old_clean,))
+
+            splits_cursor = self.conn.execute(
+                "UPDATE OR IGNORE stock_splits SET ticker = ? WHERE ticker = ?",
+                (new_clean, old_clean),
+            )
+            splits_moved = splits_cursor.rowcount
+            self.conn.execute("DELETE FROM stock_splits WHERE ticker = ?", (old_clean,))
+
+            holdings_moved = 0
+            if old_holding is not None:
+                holdings_moved = 1
+                if new_holding is None:
+                    self.conn.execute(
+                        "UPDATE holdings SET ticker = ? WHERE ticker = ?",
+                        (new_clean, old_clean),
+                    )
+                else:
+                    # Preserve asset_type / notion_page_id on target if missing
+                    merged_type = new_holding["asset_type"] or old_holding["asset_type"]
+                    merged_page = new_holding["notion_page_id"] or old_holding["notion_page_id"]
+                    self.conn.execute(
+                        "UPDATE holdings SET asset_type = ?, notion_page_id = ? WHERE ticker = ?",
+                        (merged_type, merged_page, new_clean),
+                    )
+                    self.conn.execute("DELETE FROM holdings WHERE ticker = ?", (old_clean,))
+
+        if trades_moved > 0 or self.get_trades(new_clean):
+            self.recompute_holding(new_clean)
+
+        return {
+            "trades_moved": trades_moved,
+            "splits_moved": splits_moved,
+            "holdings_moved": holdings_moved,
+        }
+
 

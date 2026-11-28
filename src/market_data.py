@@ -40,6 +40,7 @@ class MarketSnapshot:
     quotes: dict[str, Quote]
     usd_thb: float
     missing_tickers: tuple[str, ...] = ()
+    used_fallback_fx: bool = False
 
 
 @dataclass(frozen=True)
@@ -246,12 +247,17 @@ def fetch_market_data(
     symbol_overrides: Mapping[str, str] | None = None,
     period: str = "5d",
     downloader: Callable[..., Any] | None = None,
+    fallback_usd_thb: float | None = None,
 ) -> MarketSnapshot:
     """Batch-fetch latest prices, previous close (for Daily %), Gold (GC=F), and USDTHB=X via yfinance.
 
     Preserves original Notion tickers (e.g., ``BRK.B``, ``MTS-GOLD``) as keys in
     ``MarketSnapshot.quotes`` while querying Yahoo Finance with normalized or overridden
     symbols (e.g., ``BRK-B``, ``GC=F``) in a single ``yf.download`` batch.
+
+    If Yahoo Finance transiently fails to return ``USDTHB=X`` and a positive
+    ``fallback_usd_thb`` is provided, logs a ``WARNING`` and falls back to the cached rate
+    with ``used_fallback_fx=True``.
     """
     overrides = {k.strip().upper(): v.strip() for k, v in (symbol_overrides or {}).items()}
 
@@ -282,9 +288,19 @@ def fetch_market_data(
     single_symbol = len(yahoo_symbols) == 1
 
     fx_closes = _extract_valid_closes(df, FX_TICKER, single_symbol=single_symbol)
-    if not fx_closes:
+    used_fallback_fx = False
+    if fx_closes:
+        usd_thb = fx_closes[-1]
+    elif fallback_usd_thb is not None and fallback_usd_thb > 0:
+        logger.warning(
+            "Yahoo Finance failed to return live FX rate for %s; falling back to cached USD/THB %.4f.",
+            FX_TICKER,
+            fallback_usd_thb,
+        )
+        usd_thb = float(fallback_usd_thb)
+        used_fallback_fx = True
+    else:
         raise MarketDataError(f"Failed to retrieve live FX rate for {FX_TICKER}.")
-    usd_thb = fx_closes[-1]
 
     quotes: dict[str, Quote] = {}
     missing: list[str] = []
@@ -311,4 +327,5 @@ def fetch_market_data(
         quotes=quotes,
         usd_thb=usd_thb,
         missing_tickers=tuple(missing),
+        used_fallback_fx=used_fallback_fx,
     )

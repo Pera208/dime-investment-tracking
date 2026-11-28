@@ -31,6 +31,7 @@ DEFAULT_BASE_BACKOFF_SECONDS = 0.5
 
 US_SYNCABLE_ASSET_TYPES = frozenset({"Individual Stock", "Equity ETF", "Bond / Cash ETF"})
 LIVE_PRICED_ASSET_TYPES = US_SYNCABLE_ASSET_TYPES | frozenset({"Gold"})
+CASH_ASSET_TYPES = frozenset({"Cash"})
 READ_ONLY_HOLDING_PROPERTIES = frozenset({"P/L ($)"})
 
 DEFAULT_ROUNDING_DECIMALS: dict[str, int] = {
@@ -54,7 +55,6 @@ DEFAULT_ROUNDING_DECIMALS: dict[str, int] = {
     "Withholding Tax USD": 2,
     "P/L %": 6,
     "Daily %": 6,
-    "Target Weight %": 6,
 }
 
 
@@ -322,6 +322,50 @@ def build_holding_price_properties(
         "Value (฿)": prop_number(value_thb, decimals=2),
         "P/L %": prop_number(pl_pct, decimals=6),
         "Daily %": prop_number(daily_pct, decimals=6),
+        "Last Synced": prop_date(last_synced_iso),
+    }
+
+
+def build_cash_holding_properties(
+    *,
+    cash_usd: float,
+    value_thb: float,
+    last_synced_iso: str,
+    notes: str | None = None,
+    ticker: str = "USD-CASH",
+    include_ticker: bool = False,
+) -> dict[str, Any]:
+    """Build Dime Investment properties for USD-CASH Monthly Statement upsert."""
+    props: dict[str, Any] = {
+        "Asset Type": prop_select("Cash"),
+        "Status": prop_select("Active"),
+        "Current Shares": prop_number(cash_usd, decimals=7),
+        "Cost ($)": prop_number(cash_usd, decimals=2),
+        "Current Price USD": prop_number(1.0, decimals=4),
+        "Value ($)": prop_number(cash_usd, decimals=2),
+        "Value (฿)": prop_number(value_thb, decimals=2),
+        "P/L %": prop_number(0.0, decimals=6),
+        "Last Synced": prop_date(last_synced_iso),
+    }
+    if notes is not None:
+        props["Notes"] = prop_rich_text(notes)
+    if include_ticker:
+        props["Ticker"] = prop_title(ticker)
+    return props
+
+
+def build_cash_price_properties(
+    *,
+    cash_usd: float,
+    value_thb: float,
+    last_synced_iso: str,
+) -> dict[str, Any]:
+    """Build live FX update properties for active Cash rows (Value ($) = Current Shares, P/L % = 0)."""
+    return {
+        "Current Price USD": prop_number(1.0, decimals=4),
+        "Value ($)": prop_number(cash_usd, decimals=2),
+        "Value (฿)": prop_number(value_thb, decimals=2),
+        "P/L %": prop_number(0.0, decimals=6),
         "Last Synced": prop_date(last_synced_iso),
     }
 
@@ -624,6 +668,14 @@ class NotionSyncClient:
             if parsed is not None:
                 cards[parsed.order] = parsed
         return cards
+
+    def get_me(self) -> dict[str, Any]:
+        """Verify Notion token validity via a lightweight read-only ``GET /users/me``."""
+        return self._request("GET", "/users/me", is_write=False)
+
+    def rename_holding_ticker(self, page_id: str, new_ticker: str) -> dict[str, Any]:
+        """Update the ``Ticker`` title property of an existing Dime Investment page."""
+        return self.update_page(page_id, {"Ticker": prop_title(new_ticker.strip().upper())})
 
     def find_history_snapshot_page(
         self,

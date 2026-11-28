@@ -18,10 +18,11 @@ Automate tracking of a personal US stock & ETF portfolio (KKP Dime! Securities) 
 
 ```text
 Gmail (no-reply@dime.co.th)
-   ├── Confirmation Note PDFs ──▶ [sync_trades.py]  ──▶ SQLite (trades, holdings) ──▶ Notion Trade Logs + Holdings
-   └── Monthly Statement PDFs ──▶ [sync_monthly.py] ──▶ Mutual Fund Notion Sync + Offshore Share Reconciler
-Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings (US + Gold GC=F) + KPI Cards
+   ├── Confirmation Note PDFs ──▶ [sync_trades.py]  ──▶ SQLite (trades, holdings) ──▶ Notion Trade Logs + Holdings ──▶ Auto Price/KPI Refresh
+   └── Monthly Statement PDFs ──▶ [sync_monthly.py] ──▶ Mutual Funds + Page 3 USD-CASH/Dividends + Offshore Share Reconciler
+Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings (US + Gold GC=F + Cash FX) + KPI Cards + data/summary.json
 Daily EOD (06:00 ICT)         ──▶ [sync_history.py] ──▶ Notion Portfolio History
+Unified CLI                   ──▶ [python -m src.cli] (health, status, add-split, rename-ticker, sync-* wrappers)
 ```
 
 ---
@@ -69,8 +70,10 @@ Each trade row spans 2 lines in `pdfplumber` output:
 ```
 - **Line 1:** `Order ID`, `Settlement Date` (`DD/MM/YYYY` → convert to ISO `YYYY-MM-DD`), `Transaction Type` (`BUY` | `SEL` | `SELL` | `REW` | `EXC` | `EXP`), `Ticker` (`SCHG`), `Unit` (`4.4193257`), `Unit Price` (`33.22`), `Currency` (`USD`), `Gross USD` (`146.81`), `Fee incl. VAT USD` (`0.24`), `Withholding Tax USD` (`0.00`), `Total USD` (`147.05`).
 - **Line 2:** `[Exchange]` (`[ARCX]`, `[NASDAQ]`, `[NYSE]` — strip/ignore for ticker matching), `Gross THB` (`4,952.24`), `Fee incl. VAT THB` (`8.10`), `Withholding Tax THB` (`0.00`), `Total THB` (`4,960.33`).
+- **Effective Date & Partial Fills:** Extract `Effective Date` (or `Trade Date` / `วันที่ทำรายการ`) from the Confirmation Note header when present (falling back to row `Settlement Date`) so T+1 settlement does not misalign with ex-split dates. If the same `(order_id, ticker)` appears multiple times in one PDF (partial fills), disambiguate subsequent fills as `f"{order_id}#{idx}"` (`#2`, `#3`, ...) so SQLite `INSERT OR IGNORE` never drops a fill.
 - **Multi-order PDFs:** A single PDF can contain multiple rows under `Order History`. Always parse every row in `Order History`; never read from the Page 2 summary box (`Total Buy` / `Total Sell`).
 - **Transaction Type mapping:** Map `SEL` → `SELL`, `BUY` → `BUY`.
+- **Monthly Statement Page 3 Cash & Dividends:** `parse_monthly_statement_pages` also extracts `Cash Balance` (USD) and `Cumulative Dividends` (USD) from Page 3 (`Offshore Securities Account Monthly Statement`, handling faux-bold doubled characters) plus `statement_month` (`YYYY-MM`). `sync_monthly.py` stores them in SQLite `monthly_snapshots`, upserts `USD-CASH` in Notion `Dime Investment`, and emits a detailed diagnostic `WARNING` (subject, date, PDF filename, page count) whenever a Monthly Statement parses `0` mutual funds.
 
 ---
 
@@ -111,6 +114,7 @@ CREATE TABLE IF NOT EXISTS holdings (
   cost_thb REAL NOT NULL DEFAULT 0,
   avg_price_usd REAL NOT NULL DEFAULT 0,
   avg_buy_fx REAL NOT NULL DEFAULT 0,
+  realized_pl_usd REAL NOT NULL DEFAULT 0, -- internal SQLite only (never synced to Notion)
   notion_page_id TEXT
 );
 
@@ -119,6 +123,20 @@ CREATE TABLE IF NOT EXISTS stock_splits (
   split_date TEXT NOT NULL,             -- YYYY-MM-DD
   ratio REAL NOT NULL,                  -- e.g., 8.0 for 8:1 split
   PRIMARY KEY (ticker, split_date)
+);
+
+CREATE TABLE IF NOT EXISTS monthly_snapshots (
+  statement_month TEXT PRIMARY KEY,     -- YYYY-MM
+  cash_usd REAL NOT NULL DEFAULT 0,
+  cumulative_dividends_usd REAL NOT NULL DEFAULT 0,
+  usd_thb REAL,
+  recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_state (
+  key TEXT PRIMARY KEY,                 -- e.g., last_usd_thb, last_price_sync_at
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 ```
 
@@ -142,15 +160,17 @@ CREATE TABLE IF NOT EXISTS stock_splits (
      - `avg_buy_fx = cost_thb / cost_usd` (if `cost_usd > 0`, else `0`)
      - `status = 'Active'`
    - On `SELL`:
+     - `realized_pl_usd += sell_proceeds_usd - (min(shares, max(current_shares, 0)) * avg_price_usd)` (accumulated and preserved in SQLite only, even across full exits and re-buys; `cost_thb`, `avg_buy_fx`, and `realized_pl_usd` remain internal to SQLite)
      - `cost_usd -= shares * avg_price_usd`
      - `cost_thb -= shares * avg_price_usd * avg_buy_fx`
      - `current_shares -= shares`
      - (`avg_price_usd` and `avg_buy_fx` remain unchanged on partial sells.)
+   - **Replay Ordering:** `recompute_holding` orders trades by `trade_date ASC, CAST(order_id AS INTEGER) ASC, order_id ASC`, placing `BUY`/`REW` before `SELL` on identical date & order_id, and `SPLIT` events before same-day trades.
    - On `SPLIT` (merged chronologically with trades by `date ASC`; split precedes same-day trades):
      - `current_shares *= ratio`
      - `avg_price_usd /= ratio`
      - (`cost_usd`, `cost_thb`, and `avg_buy_fx` remain unchanged.)
-   - **Full Exit Guard:** If `current_shares <= 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'` (and emit a warning log if `current_shares < -1e-6`). Never delete closed rows (preserves `Trade Logs` relations).
+   - **Full Exit Guard:** If `current_shares <= 1e-6`, clamp `current_shares = 0`, `cost_usd = 0`, `cost_thb = 0`, `avg_price_usd = 0`, `avg_buy_fx = 0`, and set `status = 'Closed'` (and emit a warning log if `current_shares < -1e-6`). Never delete closed rows (preserves `Trade Logs` relations and enables clean `Closed` → `Active` reactivation on re-buy without duplicating Notion rows).
 3. **FX Gain/Loss Decomposition (Live Sync):**
    - `Value ($) = current_shares * live_price_usd`
    - `Value (฿) = Value ($) * live_usd_thb`
@@ -176,11 +196,11 @@ CREATE TABLE IF NOT EXISTS stock_splits (
 - `P/L ($)` (formula — **read-only**, do NOT write via API)
 - `P/L %` (number — store as decimal, e.g., `0.1145` for `11.45%`)
 - `Daily %` (number — store as decimal, e.g., `0.0052` for `0.52%`)
-- `Target Weight %` (number)
+- `Notes` (rich_text — used e.g. by `USD-CASH` `"As of YYYY-MM statement"`)
 - `Last Synced` (date)
 - `Trade Logs` (relation → `Dime Trade Logs`)
 
-> **Asset Type Guard:** `sync_prices.py` MUST ONLY fetch prices and patch rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF", "Gold"}` (mapping `Gold` rows such as `MTS-GOLD` to `GC=F` in the single `yf.download` batch, pricing `Value ($) = Current Shares * GC=F` and `Value (฿) = Value ($) * USDTHB=X`). Never patch `Mutual Fund`, `DR`, `Crypto`, or `Cash` in `sync_prices.py` (`Mutual Fund` rows are synced via `sync_monthly.py`). When computing portfolio totals (`total_value_usd`, `total_value_thb`, `total_cost_usd`, `active_count`) for `Dime KPI Cards` and `Dime Portfolio History`, both `sync_prices.py` and `sync_history.py` MUST also include existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-priced rows so KPI totals and daily snapshots match the full Notion dashboard.
+> **Asset Type Guard:** `sync_prices.py` MUST ONLY fetch Yahoo Finance prices for rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF", "Gold"}` (mapping `Gold` rows such as `MTS-GOLD` to `GC=F` in the single `yf.download` batch, pricing `Value ($) = Current Shares * GC=F` and `Value (฿) = Value ($) * USDTHB=X`). For active `Asset Type == "Cash"` rows (such as `USD-CASH`), `sync_prices.py` keeps `Value ($) = Current Shares`, `Current Price USD = 1.0`, `P/L % = 0`, and live-updates `Value (฿) = Value ($) * USDTHB=X` without querying `yfinance` for them. Never patch `Mutual Fund`, `DR`, or `Crypto` in `sync_prices.py` (`Mutual Fund` and `USD-CASH` balances are synced via `sync_monthly.py`). When computing portfolio totals (`total_value_usd`, `total_value_thb`, `total_cost_usd`, `active_count`) for `Dime KPI Cards` and `Dime Portfolio History`, both `sync_prices.py` and `sync_history.py` MUST also include existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-priced rows so KPI totals and daily snapshots match the full Notion dashboard.
 >
 > **Auto-Logo & Metadata on New Tickers:** When `sync_trades.py` creates a brand-new `Dime Investment` page, it performs a one-time `yf.Ticker(yahoo_sym).info` lookup to populate the page external icon (`https://www.google.com/s2/favicons?domain={domain}&sz=128`, omitted gracefully if unavailable), `Asset Name` (`shortName` / `longName`), and `Asset Type` (`Equity ETF` if `quoteType == "ETF"`, else `Individual Stock`).
 
@@ -220,9 +240,11 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 ## 7. Engineering & API Constraints
 
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
-- **NY Market-Hours Guard:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed or `--force` is set.
+- **NY Market-Hours Guard & Silent-Failure Visibility:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. It caches the last known live `USD/THB` rate in SQLite `app_state` (`last_usd_thb`) and falls back to it with a `WARNING` if `USDTHB=X` transiently fails. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed, `--force` is set, or a warning/error occurred — appending ` · ⚠️ Check cron.log` in `Detail` whenever fallback FX or a sync error happens. Live `sync_prices.py` runs also write an atomic `data/summary.json` snapshot.
+- **Auto Post-Trade/Split Price Refresh:** Live `sync_trades.py --sync-notion` and `sync_splits.py` runs automatically invoke `run_sync_prices(..., force=True)` whenever `>= 1` trade or split was synced to Notion (skipped in `--dry-run`).
+- **OCI Operational Safety (`src/ops.py` & `src/cli.py`):** All live sync/mutation commands acquire an `fcntl.flock` lock (`data/.sync.lock`), take rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned) before live writes, and keep `data/cron.log` trimmed under 2 MB. `python -m src.cli` provides unified commands: `health`, `status`, `add-split TICKER YYYY-MM-DD RATIO`, `rename-ticker OLD NEW`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, and `backfill`.
 - **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`. `Asset Type == "Gold"` rows map to `GC=F` in the single `yf.download` batch.
-- **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `sync_splits.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
+- **Dry-Run Flag:** Every sync/mutation script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `sync_splits.py`, `backfill.py`, `cli.py add-split`, `cli.py rename-ticker`) must support `--dry-run` so changes can be audited before writing to SQLite or Notion.
 
 ---
 
@@ -232,6 +254,7 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 2. **Milestone 2 — Gmail Ingestion & Backfill:** `gmail_client.py` (IMAP + App Password), `sync_trades.py`, `backfill.py` (with `--dry-run`).
 3. **Milestone 3 — Market Data & Notion Sync:** `market_data.py` (`yfinance` + `USDTHB=X`), `notion_sync.py`, `sync_prices.py`, `sync_history.py`.
 4. **Milestone 4 — KPI THB, Auto-Logos, Live Gold & Monthly Statement Reconciler:** THB P/L on KPI Card #3, one-time `yfinance` favicon/metadata on new tickers, quiet INFO skip + `processed_emails` marking for non-US confirmation notes, live Gold (`GC=F`) pricing, and `sync_monthly.py` (Page 2 Mutual Fund sync + Pages 5–6 Offshore share reconciler + `IGNORED_TICKERS`).
+5. **v2.0 Polish & Hardening:** Page 3 USD Cash/Dividends + `monthly_snapshots` + `USD-CASH` Notion upsert & live Cash FX sync, numeric Order ID sorting, internal `realized_pl_usd`, Effective Date + same-PDF partial fills, auto post-trade/split price refresh, cached `USD/THB` fallback + KPI Card #4 `⚠️ Check cron.log`, `data/summary.json`, `ops.py` (`flock`, 14-day rolling backups, 2 MB log trim), and unified `cli.py` (`health`, `status`, `add-split`, `rename-ticker`, sync wrappers).
 
 ---
 
@@ -303,3 +326,21 @@ Update the 4 existing rows matched by `Order` (`1..4`):
   - `sync_monthly.py` now inspects only the most recent Monthly Statement email by default (`latest_only=True`; `--all` scans older ones), never falling back to historical statements once the latest is processed, and logs the matched subject and PDF filename(s) at `INFO`.
   - `dime_parser.py` skips `รวม Common Stock` subtotals instead of terminating so Page 6 `กองทุน ETF` / `ETF` rows (`AVDV`, `AVUV`, `JAAA`, `SCHG`, `SGOV`, `VOO`) are all parsed and reconciled.
 - **Verification:** Added unit tests for SNDK 8:1 split math (`0.0406154 * 8 = 0.3249232`), `sync_splits` Notion patching & `--dry-run`, latest-only vs `--all` Monthly Statement selection + INFO logging, and Page 6 ETF parsing (all 43 `pytest` tests passing locally).
+
+### 2026-11-28 — v2.0 Polish & Hardening Pass
+- **Monthly Statement USD Cash, Dividends & Diagnostics (`src/dime_parser.py`, `src/ledger.py`, `src/sync_monthly.py`, `src/sync_prices.py`, `src/notion_sync.py`):**
+  - Parsed Page 3 `Cash Balance` and `Cumulative Dividends` (including faux-bold doubled tokens) + `statement_month`, persisted into SQLite `monthly_snapshots`, and upserted `USD-CASH` in Notion `Dime Investment` (`Asset Type = Cash`, `Status = Active`, `Current Price USD = 1.0`, `P/L % = 0`, `Notes = "As of YYYY-MM statement"`).
+  - Updated `sync_prices.py` and `sync_history.py` so active `Cash` rows keep `Value ($) = Current Shares` and live-update `Value (฿) = Value ($) * usd_thb` as FX moves without querying `yfinance`.
+  - Added rich `WARNING` diagnostics (subject, date, PDF filename, page count) when a Monthly Statement parses `0` mutual funds. Removed `Target Weight %` from `AGENTS.md` and `DEFAULT_ROUNDING_DECIMALS`.
+- **Ledger, Splits & Trade Edge Cases (`src/ledger.py`, `src/dime_parser.py`, `src/sync_trades.py`, `src/sync_splits.py`):**
+  - Updated `recompute_holding` ordering to `trade_date ASC, CAST(order_id AS INTEGER) ASC, order_id ASC` with `BUY`/`REW` before `SELL` on identical date & order_id.
+  - Added internal SQLite-only `holdings.realized_pl_usd` accumulated on every `SELL` and preserved across full exits and re-buys (never written to Notion).
+  - Extracted `Effective Date` from Confirmation Note PDFs (falling back to Settlement Date) and disambiguated same-PDF partial fills (`f"{order_id}#{idx}"`).
+  - Auto-triggered `run_sync_prices(..., force=True)` at the end of live `sync_trades.py` / `sync_splits.py` when `>= 1` trade or split was synced to Notion (skipped in `--dry-run`).
+- **FX Cache Fallback & Silent-Failure Visibility (`src/market_data.py`, `src/ledger.py`, `src/sync_prices.py`):**
+  - Added SQLite `app_state` table caching `last_usd_thb` and `last_price_sync_at`; `fetch_market_data` falls back to cached FX with a `WARNING` if `USDTHB=X` fails.
+  - KPI Card #4 (`Sync Status`) appends ` · ⚠️ Check cron.log` in `Detail` whenever fallback FX or a live sync error occurs. Live `sync_prices.py` writes atomic `data/summary.json`.
+- **OCI Reliability & Unified CLI (`src/ops.py`, `src/cli.py`):**
+  - Added `fcntl.flock` locking (`data/.sync.lock`), rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned), and 2 MB log trimming (`data/cron.log`) across all sync commands.
+  - Added unified CLI `python -m src.cli` (`health`, `status`, `add-split`, `rename-ticker`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, `backfill`).
+- **Verification:** Added comprehensive 100% local & mocked `pytest` tests across `tests/test_parser.py`, `tests/test_ledger.py`, `tests/test_market_and_notion.py`, `tests/test_monthly_sync.py`, and new `tests/test_ops_and_cli.py` (all 64 tests passing locally with zero live credentials).

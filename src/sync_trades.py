@@ -25,6 +25,7 @@ from src.notion_sync import (
     build_trade_log_properties,
     diff_notion_properties,
 )
+from src.ops import create_rolling_backup, default_lock_path, sync_lock, trim_log_file
 from src.sync_splits import AppliedSplit, sync_splits_in_ledger
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class SyncResult:
     all_holdings: list[HoldingRecord] = field(default_factory=list)
     applied_splits: list[AppliedSplit] = field(default_factory=list)
     notion: NotionTradeSyncStats = field(default_factory=NotionTradeSyncStats)
+    price_refresh_triggered: bool = False
     errors: list[str] = field(default_factory=list)
 
 
@@ -189,166 +191,212 @@ def run_sync_trades(
     mailbox: str = "INBOX",
     sync_notion: bool = False,
     sync_splits: bool = False,
+    auto_refresh_prices: bool = True,
     gmail_client: GmailClient | None = None,
     notion_client: NotionSyncClient | None = None,
     metadata_fetcher: Callable[[str], TickerMetadata] | None = None,
     splits_fetcher: Callable[..., list[StockSplitEvent]] | None = None,
+    price_refresher: Callable[..., object] | None = None,
+    _acquire_lock: bool = True,
 ) -> SyncResult:
     """Fetch unprocessed Dime! confirmation emails, parse PDFs, and update SQLite (+ optional Notion).
 
     When ``dry_run=True``, all reads come from a read-only snapshot copied into
     memory so zero writes are made to SQLite or Notion.
+    When ``not dry_run`` and ``sync_notion=True`` and ``>= 1`` trade or split was synced
+    to Notion, automatically triggers a live price + KPI refresh (``force=True``).
     """
     if limit is not None and limit < 1:
         raise ValueError("--limit must be a positive integer.")
     since_date = _validate_since(since)
 
-    target_db = db_path if db_path is not None else config.db_path
+    target_db = Path(db_path) if db_path is not None else config.db_path
     result = SyncResult(dry_run=dry_run)
     updated_ticker_set: set[str] = set()
 
-    if dry_run:
-        ledger_ctx = Ledger.open_dry_run_copy(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
-    else:
-        ledger_ctx = Ledger(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
-
-    client_ctx = (
-        nullcontext(gmail_client)
-        if gmail_client is not None
-        else GmailClient(config.gmail_address, config.gmail_app_password)
+    lock_ctx = (
+        sync_lock(default_lock_path(target_db))
+        if (_acquire_lock and not dry_run)
+        else nullcontext()
     )
 
-    def _handle_skipped(_message_id: str, _subject: str) -> None:
-        result.emails_matched += 1
-        result.emails_skipped += 1
+    with lock_ctx:
+        if not dry_run:
+            create_rolling_backup(target_db)
 
-    with ledger_ctx as ledger, client_ctx as client:
-        for email_msg in client.iter_confirmation_emails(
-            since=since_date,
-            mailbox=mailbox,
-            skip_message_ids=ledger.is_email_processed,
-            on_skipped=_handle_skipped,
-        ):
+        if dry_run:
+            ledger_ctx = Ledger.open_dry_run_copy(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
+            )
+        else:
+            ledger_ctx = Ledger(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
+            )
+
+        client_ctx = (
+            nullcontext(gmail_client)
+            if gmail_client is not None
+            else GmailClient(config.gmail_address, config.gmail_app_password)
+        )
+
+        def _handle_skipped(_message_id: str, _subject: str) -> None:
             result.emails_matched += 1
+            result.emails_skipped += 1
 
-            # Defensive check in case an already-processed email slipped past header check
-            if ledger.is_email_processed(email_msg.message_id):
-                result.emails_skipped += 1
-                continue
+        with ledger_ctx as ledger, client_ctx as client:
+            for email_msg in client.iter_confirmation_emails(
+                since=since_date,
+                mailbox=mailbox,
+                skip_message_ids=ledger.is_email_processed,
+                on_skipped=_handle_skipped,
+            ):
+                result.emails_matched += 1
 
-            if not email_msg.attachments:
-                logger.warning(
-                    "Confirmation Note email %s (%r) has 0 PDF attachments; "
-                    "not marking in processed_emails.",
-                    email_msg.message_id,
-                    email_msg.subject,
-                )
-                result.emails_processed += 1
-                if limit is not None and result.emails_processed >= limit:
-                    break
-                continue
-
-            email_had_error = False
-            trades_parsed_in_email = 0
-            saw_non_us_marker = dime_parser.is_non_us_confirmation_text(email_msg.subject)
-
-            for attachment in email_msg.attachments:
-                try:
-                    pdf_text = dime_parser.extract_pdf_text(
-                        attachment.data,
-                        password=config.dime_pdf_password or None,
-                    )
-                    trades = dime_parser.parse_confirmation_text(pdf_text)
-                except DimeParseError as exc:
-                    err_msg = (
-                        f"Failed to parse {attachment.filename!r} from email "
-                        f"{email_msg.message_id} ({email_msg.subject!r}): {exc}"
-                    )
-                    logger.error(err_msg)
-                    result.errors.append(err_msg)
-                    email_had_error = True
+                # Defensive check in case an already-processed email slipped past header check
+                if ledger.is_email_processed(email_msg.message_id):
+                    result.emails_skipped += 1
                     continue
 
-                if dime_parser.is_non_us_confirmation_text(pdf_text):
-                    saw_non_us_marker = True
-
-                result.pdfs_parsed += 1
-                trades_parsed_in_email += len(trades)
-                for trade in trades:
-                    inserted = ledger.record_trade(trade)
-                    if inserted:
-                        result.new_trades.append(trade)
-                        updated_ticker_set.add(trade.ticker)
-                    else:
-                        result.duplicate_trades += 1
-
-            if trades_parsed_in_email == 0 and not email_had_error:
-                if saw_non_us_marker:
-                    logger.info(
-                        "Skipped non-US confirmation note %s (%r)",
+                if not email_msg.attachments:
+                    logger.warning(
+                        "Confirmation Note email %s (%r) has 0 PDF attachments; "
+                        "not marking in processed_emails.",
                         email_msg.message_id,
                         email_msg.subject,
                     )
+                    result.emails_processed += 1
+                    if limit is not None and result.emails_processed >= limit:
+                        break
+                    continue
+
+                email_had_error = False
+                trades_parsed_in_email = 0
+                saw_non_us_marker = dime_parser.is_non_us_confirmation_text(email_msg.subject)
+
+                for attachment in email_msg.attachments:
+                    try:
+                        pdf_text = dime_parser.extract_pdf_text(
+                            attachment.data,
+                            password=config.dime_pdf_password or None,
+                        )
+                        trades = dime_parser.parse_confirmation_text(pdf_text)
+                    except DimeParseError as exc:
+                        err_msg = (
+                            f"Failed to parse {attachment.filename!r} from email "
+                            f"{email_msg.message_id} ({email_msg.subject!r}): {exc}"
+                        )
+                        logger.error(err_msg)
+                        result.errors.append(err_msg)
+                        email_had_error = True
+                        continue
+
+                    if dime_parser.is_non_us_confirmation_text(pdf_text):
+                        saw_non_us_marker = True
+
+                    result.pdfs_parsed += 1
+                    trades_parsed_in_email += len(trades)
+                    for trade in trades:
+                        inserted = ledger.record_trade(trade)
+                        if inserted:
+                            result.new_trades.append(trade)
+                            updated_ticker_set.add(trade.ticker)
+                        else:
+                            result.duplicate_trades += 1
+
+                if trades_parsed_in_email == 0 and not email_had_error:
+                    if saw_non_us_marker:
+                        logger.info(
+                            "Skipped non-US confirmation note %s (%r)",
+                            email_msg.message_id,
+                            email_msg.subject,
+                        )
+                        ledger.mark_email_processed(
+                            email_msg.message_id,
+                            subject=email_msg.subject,
+                        )
+                        result.non_us_emails_skipped += 1
+                    else:
+                        logger.warning(
+                            "Confirmation Note email %s (%r) parsed 0 trades from %d PDF(s); "
+                            "not marking in processed_emails.",
+                            email_msg.message_id,
+                            email_msg.subject,
+                            len(email_msg.attachments),
+                        )
+                elif not email_had_error:
                     ledger.mark_email_processed(
                         email_msg.message_id,
                         subject=email_msg.subject,
                     )
-                    result.non_us_emails_skipped += 1
-                else:
-                    logger.warning(
-                        "Confirmation Note email %s (%r) parsed 0 trades from %d PDF(s); "
-                        "not marking in processed_emails.",
-                        email_msg.message_id,
-                        email_msg.subject,
-                        len(email_msg.attachments),
-                    )
-            elif not email_had_error:
-                ledger.mark_email_processed(
-                    email_msg.message_id,
-                    subject=email_msg.subject,
-                )
 
-            result.emails_processed += 1
-            if limit is not None and result.emails_processed >= limit:
-                break
+                result.emails_processed += 1
+                if limit is not None and result.emails_processed >= limit:
+                    break
 
-        if sync_splits:
-            _checked, applied_splits, split_holdings = sync_splits_in_ledger(
-                ledger,
-                splits_fetcher=splits_fetcher,
-            )
-            result.applied_splits = applied_splits
-            for split_holding in split_holdings:
-                updated_ticker_set.add(split_holding.ticker)
-
-        result.updated_tickers = sorted(updated_ticker_set)
-        result.updated_holdings = [
-            h
-            for ticker in result.updated_tickers
-            if (h := ledger.get_holding(ticker)) is not None
-        ]
-        result.all_holdings = ledger.get_all_holdings()
-
-        if sync_notion:
-            notion_ctx = (
-                nullcontext(notion_client)
-                if notion_client is not None
-                else NotionSyncClient(config.notion_token)
-            )
-            with notion_ctx as notion:
-                result.notion = sync_ledger_to_notion(
+            if sync_splits:
+                _checked, applied_splits, split_holdings = sync_splits_in_ledger(
                     ledger,
-                    config,
-                    notion,
-                    dry_run=dry_run,
-                    metadata_fetcher=metadata_fetcher,
+                    splits_fetcher=splits_fetcher,
                 )
+                result.applied_splits = applied_splits
+                for split_holding in split_holdings:
+                    updated_ticker_set.add(split_holding.ticker)
+
+            result.updated_tickers = sorted(updated_ticker_set)
+            result.updated_holdings = [
+                h
+                for ticker in result.updated_tickers
+                if (h := ledger.get_holding(ticker)) is not None
+            ]
+            result.all_holdings = ledger.get_all_holdings()
+
+            if sync_notion:
+                notion_ctx = (
+                    nullcontext(notion_client)
+                    if notion_client is not None
+                    else NotionSyncClient(config.notion_token)
+                )
+                with notion_ctx as notion:
+                    result.notion = sync_ledger_to_notion(
+                        ledger,
+                        config,
+                        notion,
+                        dry_run=dry_run,
+                        metadata_fetcher=metadata_fetcher,
+                    )
+
+        synced_any_to_notion = (
+            sync_notion
+            and (
+                result.notion.trades_created > 0
+                or result.notion.holdings_created > 0
+                or result.notion.holdings_updated > 0
+                or bool(result.applied_splits)
+            )
+        )
+        if not dry_run and auto_refresh_prices and synced_any_to_notion:
+            try:
+                if price_refresher is not None:
+                    price_refresher(config, force=True, dry_run=False, db_path=target_db)
+                else:
+                    from src.sync_prices import run_sync_prices
+
+                    run_sync_prices(
+                        config,
+                        dry_run=False,
+                        force=True,
+                        db_path=target_db,
+                        notion_client=notion_client,
+                        _acquire_lock=False,
+                    )
+                result.price_refresh_triggered = True
+            except Exception as exc:
+                logger.warning("Post-trade live price + KPI refresh failed: %s", exc)
+
+        if not dry_run and str(target_db) != ":memory:":
+            trim_log_file(target_db.parent / "cron.log")
 
     return result
 

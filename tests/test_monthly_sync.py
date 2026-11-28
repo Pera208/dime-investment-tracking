@@ -718,3 +718,138 @@ def test_monthly_statement_continues_past_common_stock_subtotal_into_page_6_etfs
     assert "AAPL" not in shares_by_ticker
 
 
+def test_sync_monthly_persists_page3_cash_dividends_upserts_usd_cash_and_logs_zero_mf_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_file = tmp_path / "portfolio.db"
+    _seed_sqlite(db_file)
+
+    cfg = Config(
+        db_path=db_file,
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        gmail_address="user@gmail.com",
+        gmail_app_password="app-pass",
+    )
+
+    # Monthly Statement with 0 Mutual Funds (triggers diagnostic WARNING) + Page 3 Cash & Dividends
+    pages_no_mf = [
+        "KKP Dime! Monthly Statement\nPeriod: Nov 2026\nUSD/THB: 34.00\n",
+        "Mutual Fund Portfolio\nNo mutual funds held\n",
+        (
+            "Offshore Securities Account Monthly Statement\n"
+            "CCaasshh BBaallaannccee 330066..1144 UUSSDD\n"
+            "CCuummuullaattiivvee DDiivviiddeennddss 114400..4488 UUSSDD\n"
+        ),
+        "Thai Equities\n",
+        "Offshore Securities Portfolio\nSCHG [ARCX] Schwab 4.4193257 33.27 35.00 154.68\n",
+    ]
+    monkeypatch.setattr(
+        "src.dime_parser.extract_pdf_pages",
+        lambda pdf_source, password=None: list(pages_no_mf),
+    )
+
+    raw_emails = [
+        _build_raw_email(
+            message_id="<msg-monthly-cash@dime.co.th>",
+            subject="[Dime!] Monthly Statement Nov 2026",
+            attachments=[("Dime_Nov2026.pdf", b"CASH_PDF", "application/pdf")],
+        )
+    ]
+
+    holdings_pages: list[dict[str, Any]] = []
+    recorded_writes: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.method in {"POST", "PATCH"}:
+            body = json.loads(request.content.decode("utf-8"))
+            recorded_writes.append((request.method, request.url.path, body))
+            return httpx.Response(200, json={"id": "pg-usd-cash"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    fixed_now = datetime(2026, 11, 28, 10, 0, 0, tzinfo=ICT_TZ)
+
+    # 1. Dry-run: WOULD_CREATE USD-CASH, zero writes to Notion or SQLite, logs 0-MF diagnostic WARNING
+    imap_dry = FakeIMAP4SSL(raw_emails)
+    http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: imap_dry) as gmail,
+        NotionSyncClient("ntn_test", client=http_dry, sleep_fn=lambda _: None) as notion,
+        caplog.at_level(logging.WARNING, logger="src.sync_monthly"),
+    ):
+        dry_res = run_sync_monthly(
+            cfg,
+            dry_run=True,
+            gmail_client=gmail,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=fixed_now,
+        )
+
+    assert recorded_writes == []
+    assert dry_res.cash_usd == pytest.approx(306.14)
+    assert dry_res.cumulative_dividends_usd == pytest.approx(140.48)
+    assert dry_res.statement_month == "2026-11"
+    assert dry_res.cash_action == "WOULD_CREATE"
+    assert any(
+        "0 mutual funds" in rec.message
+        and "Monthly Statement Nov 2026" in rec.message
+        and "Dime_Nov2026.pdf" in rec.message
+        and "pages=5" in rec.message
+        for rec in caplog.records
+    )
+
+    with Ledger(db_file) as ledger:
+        assert ledger.get_monthly_snapshots() == []
+
+    # 2. Live run: stores monthly_snapshots in SQLite and creates USD-CASH row in Notion
+    imap_live = FakeIMAP4SSL(raw_emails)
+    http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with (
+        GmailClient("user@gmail.com", "app-pass", imap_factory=lambda h, p: imap_live) as gmail,
+        NotionSyncClient("ntn_test", client=http_live, sleep_fn=lambda _: None) as notion,
+    ):
+        live_res = run_sync_monthly(
+            cfg,
+            dry_run=False,
+            gmail_client=gmail,
+            notion_client=notion,
+            fx_fetcher=lambda: 34.0,
+            now_ict=fixed_now,
+        )
+
+    assert live_res.cash_action == "CREATED"
+    assert len(recorded_writes) == 1
+    method, path, body = recorded_writes[0]
+    assert method == "POST"
+    assert path == "/v1/pages"
+    props = body["properties"]
+    assert props["Ticker"]["title"][0]["text"]["content"] == "USD-CASH"
+    assert props["Asset Type"]["select"]["name"] == "Cash"
+    assert props["Status"]["select"]["name"] == "Active"
+    assert props["Current Shares"]["number"] == pytest.approx(306.14)
+    assert props["Cost ($)"]["number"] == pytest.approx(306.14)
+    assert props["Current Price USD"]["number"] == pytest.approx(1.0)
+    assert props["Value ($)"]["number"] == pytest.approx(306.14)
+    assert props["Value (฿)"]["number"] == pytest.approx(round(306.14 * 34.0, 2))
+    assert props["P/L %"]["number"] == 0.0
+    assert props["Notes"]["rich_text"][0]["text"]["content"] == "As of 2026-11 statement"
+    assert props["Last Synced"]["date"]["start"] == "2026-11-28T10:00:00+07:00"
+
+    with Ledger(db_file) as ledger:
+        snap = ledger.get_latest_monthly_snapshot()
+        assert snap is not None
+        assert snap.statement_month == "2026-11"
+        assert snap.cash_usd == pytest.approx(306.14)
+        assert snap.cumulative_dividends_usd == pytest.approx(140.48)
+
+    summary = format_monthly_summary(live_res)
+    assert "306.14" in summary
+    assert "140.48" in summary
+
+
+

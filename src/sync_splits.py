@@ -3,7 +3,8 @@
 Checks ``yf.Ticker(yahoo_sym).splits`` for active US holdings after their earliest
 recorded trade date, stores any newly discovered splits in SQLite ``stock_splits``,
 recomputes split-adjusted ``Current Shares`` and ``Avg Price USD`` (leaving
-``cost_usd`` and ``cost_thb`` unchanged), and patches updated rows to Notion.
+``cost_usd`` and ``cost_thb`` unchanged), patches updated rows to Notion, and
+automatically triggers a live price + KPI refresh when ``>= 1`` split is synced.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from src.notion_sync import (
     diff_notion_properties,
     prop_number,
 )
+from src.ops import create_rolling_backup, default_lock_path, sync_lock, trim_log_file
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,7 @@ class SplitSyncResult:
     updated_holdings: list[HoldingRecord] = field(default_factory=list)
     notion_updated_count: int = 0
     notion_skipped_count: int = 0
+    price_refresh_triggered: bool = False
 
 
 def sync_splits_in_ledger(
@@ -131,75 +134,138 @@ def sync_splits_in_ledger(
     return tickers_checked, applied, updated_holdings
 
 
+def patch_split_holdings_to_notion(
+    updated_holdings: Sequence[HoldingRecord],
+    config: Config,
+    notion: NotionSyncClient,
+    *,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Patch split-adjusted ``Current Shares`` and ``Avg Price USD`` to Notion."""
+    holdings_pages = notion.fetch_holdings(config.notion_holdings_db_id)
+    pages_by_ticker = {h.ticker.upper(): h for h in holdings_pages if h.ticker}
+
+    updated_count = 0
+    skipped_count = 0
+
+    for holding in updated_holdings:
+        page = pages_by_ticker.get(holding.ticker.upper())
+        if page is None:
+            logger.warning(
+                "Split-adjusted ticker %s not found in Notion Dime Investment; skipping patch.",
+                holding.ticker,
+            )
+            skipped_count += 1
+            continue
+
+        desired_props = {
+            "Current Shares": prop_number(holding.current_shares, decimals=7),
+            "Avg Price USD": prop_number(holding.avg_price_usd, decimals=4),
+        }
+        patch_props = diff_notion_properties(page.properties, desired_props)
+        if patch_props:
+            updated_count += 1
+            if not dry_run:
+                notion.update_page(page.page_id, patch_props)
+        else:
+            skipped_count += 1
+
+    return updated_count, skipped_count
+
+
 def run_sync_splits(
     config: Config,
     *,
     dry_run: bool = False,
     db_path: str | Path | None = None,
     sync_notion: bool = True,
+    auto_refresh_prices: bool = True,
     notion_client: NotionSyncClient | None = None,
     splits_fetcher: Callable[..., list[StockSplitEvent]] | None = None,
+    price_refresher: Callable[..., object] | None = None,
+    _acquire_lock: bool = True,
 ) -> SplitSyncResult:
     """Check active US holdings for new stock splits, update SQLite, and patch Notion."""
     target_db = Path(db_path) if db_path is not None else config.db_path
     result = SplitSyncResult(dry_run=dry_run)
 
-    if dry_run:
-        ledger_ctx = Ledger.open_dry_run_copy(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
-    else:
-        ledger_ctx = Ledger(
-            target_db,
-            include_fees_in_cost=config.include_fees_in_cost,
-        )
+    lock_ctx = (
+        sync_lock(default_lock_path(target_db))
+        if (_acquire_lock and not dry_run)
+        else nullcontext()
+    )
 
-    with ledger_ctx as ledger:
-        tickers_checked, new_splits, updated_holdings = sync_splits_in_ledger(
-            ledger,
-            splits_fetcher=splits_fetcher,
-        )
-        result.tickers_checked = tickers_checked
-        result.new_splits = new_splits
-        result.updated_holdings = updated_holdings
+    with lock_ctx:
+        if not dry_run:
+            create_rolling_backup(target_db)
 
-        if sync_notion and updated_holdings:
-            if notion_client is not None:
-                notion_ctx = nullcontext(notion_client)
-            elif config.notion_token and config.notion_holdings_db_id:
-                notion_ctx = NotionSyncClient(config.notion_token)
-            else:
-                logger.warning(
-                    "Skipping Notion split patch: NOTION_TOKEN or NOTION_HOLDINGS_DB_ID not configured."
-                )
-                return result
+        if dry_run:
+            ledger_ctx = Ledger.open_dry_run_copy(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
+            )
+        else:
+            ledger_ctx = Ledger(
+                target_db,
+                include_fees_in_cost=config.include_fees_in_cost,
+            )
 
-            with notion_ctx as notion:
-                holdings_pages = notion.fetch_holdings(config.notion_holdings_db_id)
-                pages_by_ticker = {h.ticker.upper(): h for h in holdings_pages if h.ticker}
+        with ledger_ctx as ledger:
+            tickers_checked, new_splits, updated_holdings = sync_splits_in_ledger(
+                ledger,
+                splits_fetcher=splits_fetcher,
+            )
+            result.tickers_checked = tickers_checked
+            result.new_splits = new_splits
+            result.updated_holdings = updated_holdings
 
-                for holding in updated_holdings:
-                    page = pages_by_ticker.get(holding.ticker.upper())
-                    if page is None:
-                        logger.warning(
-                            "Split-adjusted ticker %s not found in Notion Dime Investment; skipping patch.",
-                            holding.ticker,
-                        )
-                        result.notion_skipped_count += 1
-                        continue
+            if sync_notion and updated_holdings:
+                if notion_client is not None:
+                    notion_ctx = nullcontext(notion_client)
+                elif config.notion_token and config.notion_holdings_db_id:
+                    notion_ctx = NotionSyncClient(config.notion_token)
+                else:
+                    logger.warning(
+                        "Skipping Notion split patch: NOTION_TOKEN or NOTION_HOLDINGS_DB_ID not configured."
+                    )
+                    return result
 
-                    desired_props = {
-                        "Current Shares": prop_number(holding.current_shares, decimals=7),
-                        "Avg Price USD": prop_number(holding.avg_price_usd, decimals=4),
-                    }
-                    patch_props = diff_notion_properties(page.properties, desired_props)
-                    if patch_props:
-                        result.notion_updated_count += 1
-                        if not dry_run:
-                            notion.update_page(page.page_id, patch_props)
-                    else:
-                        result.notion_skipped_count += 1
+                with notion_ctx as notion:
+                    u_cnt, s_cnt = patch_split_holdings_to_notion(
+                        updated_holdings,
+                        config,
+                        notion,
+                        dry_run=dry_run,
+                    )
+                    result.notion_updated_count = u_cnt
+                    result.notion_skipped_count = s_cnt
+
+        if (
+            not dry_run
+            and sync_notion
+            and auto_refresh_prices
+            and result.notion_updated_count > 0
+        ):
+            try:
+                if price_refresher is not None:
+                    price_refresher(config, force=True, dry_run=False, db_path=target_db)
+                else:
+                    from src.sync_prices import run_sync_prices
+
+                    run_sync_prices(
+                        config,
+                        dry_run=False,
+                        force=True,
+                        db_path=target_db,
+                        notion_client=notion_client,
+                        _acquire_lock=False,
+                    )
+                result.price_refresh_triggered = True
+            except Exception as exc:
+                logger.warning("Post-split live price + KPI refresh failed: %s", exc)
+
+        if not dry_run and str(target_db) != ":memory:":
+            trim_log_file(target_db.parent / "cron.log")
 
     return result
 

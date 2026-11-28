@@ -1,1 +1,7 @@
 .env
+AI_STUDIO.md
+data/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]

@@ -1,0 +1,543 @@
+"""Local SQLite ledger and weighted-average cost basis engine."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from src.dime_parser import ParsedTrade
+
+FULL_EXIT_EPSILON = 1e-6
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS processed_emails (
+  message_id TEXT PRIMARY KEY,
+  subject TEXT,
+  processed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trades (
+  order_id TEXT NOT NULL,
+  ticker TEXT NOT NULL,
+  trade_date TEXT NOT NULL,
+  trade_type TEXT NOT NULL,
+  shares REAL NOT NULL,
+  price_usd REAL NOT NULL,
+  gross_usd REAL NOT NULL,
+  fee_usd REAL NOT NULL,
+  total_usd REAL NOT NULL,
+  gross_thb REAL NOT NULL,
+  total_thb REAL NOT NULL,
+  fee_thb REAL NOT NULL,
+  fx_rate_at_buy REAL NOT NULL,
+  withholding_tax_usd REAL DEFAULT 0,
+  notion_page_id TEXT,
+  PRIMARY KEY (order_id, ticker)
+);
+
+CREATE TABLE IF NOT EXISTS holdings (
+  ticker TEXT PRIMARY KEY,
+  asset_type TEXT,
+  status TEXT NOT NULL DEFAULT 'Active',
+  current_shares REAL NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  cost_thb REAL NOT NULL DEFAULT 0,
+  avg_price_usd REAL NOT NULL DEFAULT 0,
+  avg_buy_fx REAL NOT NULL DEFAULT 0,
+  notion_page_id TEXT
+);
+"""
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    """Canonical trade row stored in SQLite ``trades`` table."""
+
+    order_id: str
+    ticker: str
+    trade_date: str  # YYYY-MM-DD
+    trade_type: str  # BUY, SELL, DIVIDEND
+    shares: float
+    price_usd: float
+    gross_usd: float
+    fee_usd: float
+    total_usd: float
+    gross_thb: float
+    total_thb: float
+    fee_thb: float
+    fx_rate_at_buy: float
+    withholding_tax_usd: float = 0.0
+    notion_page_id: str | None = None
+
+
+@dataclass(frozen=True)
+class HoldingRecord:
+    """Aggregated holding position stored in SQLite ``holdings`` table."""
+
+    ticker: str
+    asset_type: str | None
+    status: str
+    current_shares: float
+    cost_usd: float
+    cost_thb: float
+    avg_price_usd: float
+    avg_buy_fx: float
+    notion_page_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PositionValuation:
+    """Zero-drift live valuation and THB Stock/FX P/L decomposition."""
+
+    ticker: str
+    current_shares: float
+    live_price_usd: float
+    live_usd_thb: float
+    value_usd: float
+    value_thb: float
+    cost_usd: float
+    cost_thb: float
+    pl_usd: float
+    pl_pct: float
+    stock_pl_thb: float
+    fx_pl_thb: float
+    total_pl_thb: float
+
+
+def compute_position_valuation(
+    holding: HoldingRecord,
+    live_price_usd: float,
+    live_usd_thb: float,
+) -> PositionValuation:
+    """Compute zero-drift valuation and Stock/FX THB P/L breakdown from scratch."""
+    value_usd = holding.current_shares * live_price_usd
+    value_thb = value_usd * live_usd_thb
+    pl_usd = value_usd - holding.cost_usd
+    pl_pct = (pl_usd / holding.cost_usd) if holding.cost_usd > 0 else 0.0
+    stock_pl_thb = (value_usd - holding.cost_usd) * live_usd_thb
+    fx_pl_thb = holding.cost_usd * (live_usd_thb - holding.avg_buy_fx)
+    total_pl_thb = stock_pl_thb + fx_pl_thb
+
+    return PositionValuation(
+        ticker=holding.ticker,
+        current_shares=holding.current_shares,
+        live_price_usd=live_price_usd,
+        live_usd_thb=live_usd_thb,
+        value_usd=value_usd,
+        value_thb=value_thb,
+        cost_usd=holding.cost_usd,
+        cost_thb=holding.cost_thb,
+        pl_usd=pl_usd,
+        pl_pct=pl_pct,
+        stock_pl_thb=stock_pl_thb,
+        fx_pl_thb=fx_pl_thb,
+        total_pl_thb=total_pl_thb,
+    )
+
+
+def _normalize_trade(trade: TradeRecord | ParsedTrade | Mapping[str, Any]) -> TradeRecord:
+    if isinstance(trade, TradeRecord):
+        raw_type = trade.trade_type.strip().upper()
+        trade_type = "SELL" if raw_type == "SEL" else raw_type
+        return TradeRecord(
+            order_id=trade.order_id.strip(),
+            ticker=trade.ticker.strip().upper(),
+            trade_date=trade.trade_date.strip(),
+            trade_type=trade_type,
+            shares=float(trade.shares),
+            price_usd=float(trade.price_usd),
+            gross_usd=float(trade.gross_usd),
+            fee_usd=float(trade.fee_usd),
+            total_usd=float(trade.total_usd),
+            gross_thb=float(trade.gross_thb),
+            total_thb=float(trade.total_thb),
+            fee_thb=float(trade.fee_thb),
+            fx_rate_at_buy=float(trade.fx_rate_at_buy),
+            withholding_tax_usd=float(trade.withholding_tax_usd),
+            notion_page_id=trade.notion_page_id,
+        )
+
+    if isinstance(trade, ParsedTrade):
+        raw_type = trade.trade_type.strip().upper()
+        trade_type = "SELL" if raw_type == "SEL" else raw_type
+        return TradeRecord(
+            order_id=trade.order_id.strip(),
+            ticker=trade.ticker.strip().upper(),
+            trade_date=trade.trade_date.strip(),
+            trade_type=trade_type,
+            shares=float(trade.shares),
+            price_usd=float(trade.price_usd),
+            gross_usd=float(trade.gross_usd),
+            fee_usd=float(trade.fee_usd),
+            total_usd=float(trade.total_usd),
+            gross_thb=float(trade.gross_thb),
+            total_thb=float(trade.total_thb),
+            fee_thb=float(trade.fee_thb),
+            fx_rate_at_buy=float(trade.fx_rate_at_buy),
+            withholding_tax_usd=float(trade.withholding_tax_usd),
+            notion_page_id=None,
+        )
+
+    if isinstance(trade, Mapping):
+        raw_type = str(trade["trade_type"]).strip().upper()
+        trade_type = "SELL" if raw_type == "SEL" else raw_type
+        total_usd = float(trade["total_usd"])
+        total_thb = float(trade["total_thb"])
+        gross_usd = float(trade["gross_usd"])
+        gross_thb = float(trade["gross_thb"])
+        fx_rate = (
+            float(trade["fx_rate_at_buy"])
+            if "fx_rate_at_buy" in trade and trade["fx_rate_at_buy"] is not None
+            else (total_thb / total_usd if total_usd > 0 else (gross_thb / gross_usd if gross_usd > 0 else 0.0))
+        )
+        return TradeRecord(
+            order_id=str(trade["order_id"]).strip(),
+            ticker=str(trade["ticker"]).strip().upper(),
+            trade_date=str(trade["trade_date"]).strip(),
+            trade_type=trade_type,
+            shares=float(trade["shares"]),
+            price_usd=float(trade["price_usd"]),
+            gross_usd=gross_usd,
+            fee_usd=float(trade.get("fee_usd", 0.0)),
+            total_usd=total_usd,
+            gross_thb=gross_thb,
+            total_thb=total_thb,
+            fee_thb=float(trade.get("fee_thb", 0.0)),
+            fx_rate_at_buy=fx_rate,
+            withholding_tax_usd=float(trade.get("withholding_tax_usd", 0.0)),
+            notion_page_id=trade.get("notion_page_id"),
+        )
+
+    raise TypeError(f"Unsupported trade type: {type(trade)!r}")
+
+
+class Ledger:
+    """SQLite operational source of truth for emails, trades, and holdings."""
+
+    def __init__(self, db_path: str | Path = "data/portfolio.db", *, include_fees_in_cost: bool = True) -> None:
+        self.db_path = str(db_path)
+        self.include_fees_in_cost = include_fees_in_cost
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self.conn:
+            self.conn.executescript(SCHEMA_SQL)
+            # Ensure gross_thb exists on older local DBs created prior to adding gross_thb
+            cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(trades)").fetchall()
+            }
+            if "gross_thb" not in cols:
+                self.conn.execute("ALTER TABLE trades ADD COLUMN gross_thb REAL NOT NULL DEFAULT 0")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> Ledger:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Processed email tracking
+    # ------------------------------------------------------------------
+
+    def is_email_processed(self, message_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM processed_emails WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        return row is not None
+
+    def mark_email_processed(
+        self,
+        message_id: str,
+        subject: str | None = None,
+        processed_at: str | None = None,
+    ) -> bool:
+        timestamp = processed_at or datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_emails (message_id, subject, processed_at)
+                VALUES (?, ?, ?)
+                """,
+                (message_id, subject, timestamp),
+            )
+        return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Trades & holdings
+    # ------------------------------------------------------------------
+
+    def record_trade(
+        self,
+        trade: TradeRecord | ParsedTrade | Mapping[str, Any],
+        *,
+        asset_type: str | None = None,
+        recompute: bool = True,
+    ) -> bool:
+        """Idempotently record a trade on (order_id, ticker) and recompute its holding.
+
+        Returns True if the trade was newly inserted, or False if it already existed.
+        """
+        record = _normalize_trade(trade)
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO trades (
+                    order_id,
+                    ticker,
+                    trade_date,
+                    trade_type,
+                    shares,
+                    price_usd,
+                    gross_usd,
+                    fee_usd,
+                    total_usd,
+                    gross_thb,
+                    total_thb,
+                    fee_thb,
+                    fx_rate_at_buy,
+                    withholding_tax_usd,
+                    notion_page_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.order_id,
+                    record.ticker,
+                    record.trade_date,
+                    record.trade_type,
+                    record.shares,
+                    record.price_usd,
+                    record.gross_usd,
+                    record.fee_usd,
+                    record.total_usd,
+                    record.gross_thb,
+                    record.total_thb,
+                    record.fee_thb,
+                    record.fx_rate_at_buy,
+                    record.withholding_tax_usd,
+                    record.notion_page_id,
+                ),
+            )
+            inserted = cursor.rowcount > 0
+
+        if inserted and recompute:
+            self.recompute_holding(record.ticker, default_asset_type=asset_type)
+
+        return inserted
+
+    def recompute_holding(
+        self,
+        ticker: str,
+        *,
+        default_asset_type: str | None = None,
+    ) -> HoldingRecord | None:
+        """Replay all trades for ``ticker`` ordered by (trade_date ASC, order_id ASC).
+
+        Order-independent recomputation ensures out-of-order backfills yield
+        the exact same weighted-average cost basis and status as chronological ingestion.
+        """
+        clean_ticker = ticker.strip().upper()
+        rows = self.conn.execute(
+            """
+            SELECT *
+            FROM trades
+            WHERE ticker = ?
+            ORDER BY trade_date ASC, order_id ASC
+            """,
+            (clean_ticker,),
+        ).fetchall()
+
+        if not rows:
+            return None
+
+        existing = self.conn.execute(
+            "SELECT asset_type, notion_page_id FROM holdings WHERE ticker = ?",
+            (clean_ticker,),
+        ).fetchone()
+        asset_type = existing["asset_type"] if existing and existing["asset_type"] else default_asset_type
+        notion_page_id = existing["notion_page_id"] if existing else None
+
+        current_shares = 0.0
+        cost_usd = 0.0
+        cost_thb = 0.0
+        avg_price_usd = 0.0
+        avg_buy_fx = 0.0
+        status = "Active"
+
+        for row in rows:
+            trade_type = str(row["trade_type"]).upper()
+            shares = float(row["shares"])
+
+            if trade_type == "BUY":
+                if self.include_fees_in_cost:
+                    trade_cost_usd = float(row["total_usd"])
+                    trade_cost_thb = float(row["total_thb"])
+                else:
+                    trade_cost_usd = float(row["gross_usd"])
+                    trade_cost_thb = float(row["gross_thb"])
+
+                current_shares += shares
+                cost_usd += trade_cost_usd
+                cost_thb += trade_cost_thb
+                avg_price_usd = cost_usd / current_shares if current_shares > 0 else 0.0
+                avg_buy_fx = cost_thb / cost_usd if cost_usd > 0 else 0.0
+                status = "Active"
+
+            elif trade_type == "SELL":
+                cost_usd -= shares * avg_price_usd
+                cost_thb -= shares * avg_price_usd * avg_buy_fx
+                current_shares -= shares
+
+                if abs(current_shares) < FULL_EXIT_EPSILON:
+                    current_shares = 0.0
+                    cost_usd = 0.0
+                    cost_thb = 0.0
+                    avg_price_usd = 0.0
+                    avg_buy_fx = 0.0
+                    status = "Closed"
+
+            # DIVIDEND and other non-share-modifying events leave basis untouched.
+
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO holdings (
+                    ticker,
+                    asset_type,
+                    status,
+                    current_shares,
+                    cost_usd,
+                    cost_thb,
+                    avg_price_usd,
+                    avg_buy_fx,
+                    notion_page_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ticker) DO UPDATE SET
+                    asset_type = COALESCE(holdings.asset_type, excluded.asset_type),
+                    status = excluded.status,
+                    current_shares = excluded.current_shares,
+                    cost_usd = excluded.cost_usd,
+                    cost_thb = excluded.cost_thb,
+                    avg_price_usd = excluded.avg_price_usd,
+                    avg_buy_fx = excluded.avg_buy_fx
+                """,
+                (
+                    clean_ticker,
+                    asset_type,
+                    status,
+                    current_shares,
+                    cost_usd,
+                    cost_thb,
+                    avg_price_usd,
+                    avg_buy_fx,
+                    notion_page_id,
+                ),
+            )
+
+        return self.get_holding(clean_ticker)
+
+    def recompute_all_holdings(self) -> list[HoldingRecord]:
+        tickers = [
+            row["ticker"]
+            for row in self.conn.execute("SELECT DISTINCT ticker FROM trades ORDER BY ticker ASC").fetchall()
+        ]
+        results: list[HoldingRecord] = []
+        for ticker in tickers:
+            holding = self.recompute_holding(ticker)
+            if holding is not None:
+                results.append(holding)
+        return results
+
+    def get_holding(self, ticker: str) -> HoldingRecord | None:
+        row = self.conn.execute(
+            "SELECT * FROM holdings WHERE ticker = ?",
+            (ticker.strip().upper(),),
+        ).fetchone()
+        if row is None:
+            return None
+        return HoldingRecord(
+            ticker=row["ticker"],
+            asset_type=row["asset_type"],
+            status=row["status"],
+            current_shares=float(row["current_shares"]),
+            cost_usd=float(row["cost_usd"]),
+            cost_thb=float(row["cost_thb"]),
+            avg_price_usd=float(row["avg_price_usd"]),
+            avg_buy_fx=float(row["avg_buy_fx"]),
+            notion_page_id=row["notion_page_id"],
+        )
+
+    def get_all_holdings(self, *, status: str | None = None) -> list[HoldingRecord]:
+        if status is not None:
+            rows = self.conn.execute(
+                "SELECT * FROM holdings WHERE status = ? ORDER BY ticker ASC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM holdings ORDER BY ticker ASC").fetchall()
+
+        return [
+            HoldingRecord(
+                ticker=row["ticker"],
+                asset_type=row["asset_type"],
+                status=row["status"],
+                current_shares=float(row["current_shares"]),
+                cost_usd=float(row["cost_usd"]),
+                cost_thb=float(row["cost_thb"]),
+                avg_price_usd=float(row["avg_price_usd"]),
+                avg_buy_fx=float(row["avg_buy_fx"]),
+                notion_page_id=row["notion_page_id"],
+            )
+            for row in rows
+        ]
+
+    def get_trades(self, ticker: str | None = None) -> list[TradeRecord]:
+        if ticker is not None:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM trades
+                WHERE ticker = ?
+                ORDER BY trade_date ASC, order_id ASC
+                """,
+                (ticker.strip().upper(),),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM trades ORDER BY trade_date ASC, order_id ASC, ticker ASC"
+            ).fetchall()
+
+        return [
+            TradeRecord(
+                order_id=row["order_id"],
+                ticker=row["ticker"],
+                trade_date=row["trade_date"],
+                trade_type=row["trade_type"],
+                shares=float(row["shares"]),
+                price_usd=float(row["price_usd"]),
+                gross_usd=float(row["gross_usd"]),
+                fee_usd=float(row["fee_usd"]),
+                total_usd=float(row["total_usd"]),
+                gross_thb=float(row["gross_thb"]),
+                total_thb=float(row["total_thb"]),
+                fee_thb=float(row["fee_thb"]),
+                fx_rate_at_buy=float(row["fx_rate_at_buy"]),
+                withholding_tax_usd=float(row["withholding_tax_usd"]),
+                notion_page_id=row["notion_page_id"],
+            )
+            for row in rows
+        ]

@@ -852,4 +852,45 @@ def test_sync_monthly_persists_page3_cash_dividends_upserts_usd_cash_and_logs_ze
     assert "140.48" in summary
 
 
+def test_monthly_statement_parses_spaced_signs_from_ubuntu_pdfplumber() -> None:
+    from src.dime_parser import _parse_pct_decimal, parse_monthly_statement_text
+
+    statement_text = (
+        "Mutual Fund Portfolio (กองทุนรวม)\n"
+        "KKP NDQ100-UH-E 0.90% 408.0352 17.1554 18.0900 + 5.45% + 381.35 7,381.36\n"
+        "KKP US500-UH-E 99.10% 58,205.6426 13.7444 14.0112 + 1.94% + 15,529.27 815,530.90\n"
+        "Offshore Securities Portfolio (หลักทรัพย์ต่างประเทศ)\n"
+        "SCHG 10.62% 28.0564373 30.79 34.32 + 11.45% + 98.91 962.90\n"
+        "NVDA 5.10% 3.5000000 140.00 135.00 - 3.57% - 17.50 472.50\n"
+    )
+
+    parsed = parse_monthly_statement_text(statement_text)
+    assert len(parsed.mutual_funds) == 2
+
+    ndq, us500 = parsed.mutual_funds
+    assert ndq.fund_name == "KKP NDQ100-UH-E"
+    assert ndq.units == pytest.approx(408.0352)
+    assert ndq.avg_cost_thb == pytest.approx(17.1554)
+    assert ndq.nav_per_unit == pytest.approx(18.09)
+    assert ndq.total_return_pct == pytest.approx(0.0545)
+    assert ndq.current_value_thb == pytest.approx(7381.36)
+
+    assert us500.fund_name == "KKP US500-UH-E"
+    assert us500.units == pytest.approx(58205.6426)
+    assert us500.avg_cost_thb == pytest.approx(13.7444)
+    assert us500.nav_per_unit == pytest.approx(14.0112)
+    assert us500.total_return_pct == pytest.approx(0.0194)
+    assert us500.current_value_thb == pytest.approx(815530.90)
+
+    offshore_by_ticker = {h.ticker: h.shares for h in parsed.offshore_holdings}
+    assert offshore_by_ticker == {
+        "SCHG": pytest.approx(28.0564373),
+        "NVDA": pytest.approx(3.5),
+    }
+
+    assert _parse_pct_decimal("+ 5.45%") == pytest.approx(0.0545)
+    assert _parse_pct_decimal("- 3.57%") == pytest.approx(-0.0357)
+
+
+
 

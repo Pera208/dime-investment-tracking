@@ -46,8 +46,8 @@ NON_US_CONFIRMATION_MARKERS: tuple[str, ...] = (
 )
 
 _NUM = r"[0-9][0-9,]*(?:\.[0-9]+)?"
-_SIGNED_NUM = r"[+-]?[0-9][0-9,]*(?:\.[0-9]+)?"
-_SIGNED_PCT = r"(?:\([0-9][0-9,]*(?:\.[0-9]+)?%?\)|[+-]?[0-9][0-9,]*(?:\.[0-9]+)?%)"
+_SIGNED_NUM = r"[+-]?\s*[0-9][0-9,]*(?:\.[0-9]+)?"
+_SIGNED_PCT = r"(?:\(\s*[0-9][0-9,]*(?:\.[0-9]+)?%?\s*\)|[+-]?\s*[0-9][0-9,]*(?:\.[0-9]+)?%)"
 
 _ORDER_HISTORY_HEADER_RE = re.compile(r"\border\s+history\b", re.IGNORECASE)
 _SUMMARY_STOP_RE = re.compile(
@@ -121,7 +121,7 @@ _MF_ROW_PRIMARY_RE = re.compile(
     rf"(?P<avg_cost>{_NUM})\s+"
     rf"(?P<nav>{_NUM})\s+"
     rf"(?P<ret_pct>{_SIGNED_PCT})\s+"
-    rf"(?:(?:\({_NUM}\)|{_SIGNED_NUM})\s+)?"
+    rf"(?:(?:\(\s*{_NUM}\s*\)|{_SIGNED_NUM})\s+)?"
     rf"(?P<value_thb>{_NUM})(?:\s*THB)?$",
     re.IGNORECASE,
 )
@@ -134,7 +134,7 @@ _MF_ROW_ALT_RE = re.compile(
     rf"(?P<avg_cost>{_NUM})\s+"
     rf"(?P<nav>{_NUM})\s+"
     rf"(?P<value_thb>{_NUM})\s+"
-    rf"(?:(?:\({_NUM}\)|{_SIGNED_NUM})\s+)?"
+    rf"(?:(?:\(\s*{_NUM}\s*\)|{_SIGNED_NUM})\s+)?"
     rf"(?P<ret_pct>{_SIGNED_PCT})$",
     re.IGNORECASE,
 )
@@ -158,7 +158,8 @@ _OFFSHORE_ROW_RE = re.compile(
     rf"(?:\s+{_NUM}%)?"
     rf"\s+(?P<shares>{_NUM})"
     rf"\s+(?:USD\s+)?{_NUM}"
-    rf"\s+(?:USD\s+)?{_NUM}",
+    rf"\s+(?:USD\s+)?{_NUM}"
+    rf"(?:\s+(?:{_SIGNED_PCT}|{_SIGNED_NUM}|\(\s*{_NUM}\s*\)))*",
 )
 _NON_TICKER_WORDS = frozenset(
     {
@@ -319,7 +320,7 @@ def _parse_pct_decimal(raw: str) -> float:
     if cleaned.startswith("(") and cleaned.endswith(")"):
         negative = True
         cleaned = cleaned[1:-1].strip()
-    cleaned = cleaned.rstrip("%").replace(",", "").strip()
+    cleaned = re.sub(r"\s+", "", cleaned.rstrip("%").replace(",", ""))
     value = float(cleaned) / 100.0
     return -abs(value) if negative else value
 

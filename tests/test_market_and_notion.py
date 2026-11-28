@@ -25,7 +25,7 @@ from src.notion_sync import (
     prop_title,
 )
 from src.sync_history import run_sync_history
-from src.sync_prices import ICT_TZ, run_sync_prices
+from src.sync_prices import ICT_TZ, NY_TZ, is_ny_market_hours, run_sync_prices
 from src.sync_trades import sync_ledger_to_notion
 
 
@@ -305,13 +305,63 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             pl_pct=0.0,
             daily_pct=0.0,
         ),
-        # Non-US & Closed rows -> MUST NEVER BE FETCHED OR PATCHED!
-        _notion_holding_page(page_id="pg-mf", ticker="KKP NDQ100-UH-E", asset_type="Mutual Fund", status="Active"),
-        _notion_holding_page(page_id="pg-dr", ticker="AAPL80", asset_type="DR", status="Active"),
-        _notion_holding_page(page_id="pg-gold", ticker="GOLD", asset_type="Gold", status="Active"),
-        _notion_holding_page(page_id="pg-crypto", ticker="BTC", asset_type="Crypto", status="Active"),
-        _notion_holding_page(page_id="pg-cash", ticker="USD-CASH", asset_type="Cash", status="Active"),
-        _notion_holding_page(page_id="pg-closed", ticker="NVDA", asset_type="Individual Stock", status="Closed"),
+        # Non-US Active rows -> MUST NEVER BE FETCHED OR PATCHED,
+        # but their existing Value ($), Value (฿), and Cost ($) MUST be included in KPI totals!
+        _notion_holding_page(
+            page_id="pg-mf",
+            ticker="KKP NDQ100-UH-E",
+            asset_type="Mutual Fund",
+            status="Active",
+            cost_usd=450.0,
+            value_usd=500.0,
+            value_thb=17000.0,
+        ),
+        _notion_holding_page(
+            page_id="pg-dr",
+            ticker="AAPL80",
+            asset_type="DR",
+            status="Active",
+            cost_usd=0.0,
+            value_usd=0.0,
+            value_thb=0.0,
+        ),
+        _notion_holding_page(
+            page_id="pg-gold",
+            ticker="GOLD",
+            asset_type="Gold",
+            status="Active",
+            cost_usd=180.0,
+            value_usd=200.0,
+            value_thb=6800.0,
+        ),
+        _notion_holding_page(
+            page_id="pg-crypto",
+            ticker="BTC",
+            asset_type="Crypto",
+            status="Active",
+            cost_usd=0.0,
+            value_usd=0.0,
+            value_thb=0.0,
+        ),
+        _notion_holding_page(
+            page_id="pg-cash",
+            ticker="USD-CASH",
+            asset_type="Cash",
+            status="Active",
+            cost_usd=100.0,
+            value_usd=100.0,
+            value_thb=3370.0,
+        ),
+        # Closed row -> MUST NEVER BE FETCHED, PATCHED, OR INCLUDED IN TOTALS!
+        _notion_holding_page(
+            page_id="pg-closed",
+            ticker="NVDA",
+            asset_type="Individual Stock",
+            status="Closed",
+            cost_usd=999.0,
+            value_usd=999.0,
+            value_thb=33000.0,
+        ),
     ]
 
     kpi_pages = [
@@ -347,7 +397,8 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
             },
         )
 
-    fixed_now = datetime(2026, 11, 28, 16, 45, 0, tzinfo=ICT_TZ)
+    # Friday 2026-11-27 22:45 ICT == Friday 10:45 EST (inside NY market hours)
+    fixed_now = datetime(2026, 11, 27, 22, 45, 0, tzinfo=ICT_TZ)
 
     # First verify --dry-run makes ZERO Notion write calls
     dry_http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
@@ -364,6 +415,8 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     assert set(fetched_tickers) == {"SCHG", "BRK.B", "SGOV"}
     assert dry_res.updated_count == 2  # SCHG and SGOV would update
     assert dry_res.unchanged_count == 1  # BRK.B diff-skipped
+    assert dry_res.non_us_active_count == 5
+    assert dry_res.active_holdings_count == 8  # 3 US active + 5 non-US active (Closed NVDA excluded)
     assert len(dry_res.skipped_ineligible_tickers) == 6
     assert dry_res.kpi_updated_count == 4
 
@@ -395,7 +448,10 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
     assert schg_pos.total_pl_thb is not None
     assert schg_pos.stock_pl_thb + schg_pos.fx_pl_thb == pytest.approx(schg_pos.value_thb - 10050.0)
 
-    # Verify all 4 KPI cards updated with expected formatted values
+    # Full-portfolio KPI totals:
+    # US Value USD = 350 + 900 + 502.50 = 1,752.50; Non-US Active Value USD = 500 + 200 + 100 = 800.00 -> Total $2,552.50
+    # US Cost USD  = 300 + 800 + 500.00 = 1,600.00; Non-US Active Cost USD  = 450 + 180 + 100 = 730.00 -> Cost  $2,330.00
+    # US Value THB = 1,752.50 * 33.70 = 59,059.25;  Non-US Active Value THB = 17,000 + 6,800 + 3,370 = 27,170 -> Total ฿86,229
     kpi_patches = {path: body["properties"] for _, path, body in recorded_writes if "/v1/pages/kpi-" in path}
     assert set(kpi_patches.keys()) == {
         "/v1/pages/kpi-1",
@@ -403,10 +459,168 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
         "/v1/pages/kpi-3",
         "/v1/pages/kpi-4",
     }
-    assert kpi_patches["/v1/pages/kpi-1"]["Value"]["rich_text"][0]["text"]["content"] == "$1,752.50"
+    assert kpi_patches["/v1/pages/kpi-1"]["Value"]["rich_text"][0]["text"]["content"] == "$2,552.50"
+    assert kpi_patches["/v1/pages/kpi-1"]["Detail"]["rich_text"][0]["text"]["content"] == "Cost $2,330.00"
+    assert kpi_patches["/v1/pages/kpi-2"]["Value"]["rich_text"][0]["text"]["content"] == "฿86,229"
     assert kpi_patches["/v1/pages/kpi-2"]["Detail"]["rich_text"][0]["text"]["content"] == "FX 33.70 THB/USD"
-    assert kpi_patches["/v1/pages/kpi-3"]["Detail"]["rich_text"][0]["text"]["content"] == "3 active holdings"
-    assert kpi_patches["/v1/pages/kpi-4"]["Value"]["rich_text"][0]["text"]["content"] == "Live · 16:45 ICT"
+    assert kpi_patches["/v1/pages/kpi-3"]["Detail"]["rich_text"][0]["text"]["content"] == "8 active holdings"
+    assert kpi_patches["/v1/pages/kpi-4"]["Value"]["rich_text"][0]["text"]["content"] == "Live · 22:45 ICT"
+
+
+def test_ny_market_hours_guard_skips_off_hours_and_weekend_unless_forced(tmp_path: Path) -> None:
+    # Direct boundary checks in America/New_York
+    assert is_ny_market_hours(datetime(2026, 11, 23, 9, 30, tzinfo=NY_TZ)) is True   # Mon open
+    assert is_ny_market_hours(datetime(2026, 11, 27, 16, 30, tzinfo=NY_TZ)) is True  # Fri close
+    assert is_ny_market_hours(datetime(2026, 11, 27, 9, 29, tzinfo=NY_TZ)) is False  # Fri pre-open
+    assert is_ny_market_hours(datetime(2026, 11, 27, 16, 31, tzinfo=NY_TZ)) is False # Fri after-close
+    assert is_ny_market_hours(datetime(2026, 11, 28, 12, 0, tzinfo=NY_TZ)) is False  # Saturday
+    assert is_ny_market_hours(datetime(2026, 11, 29, 12, 0, tzinfo=NY_TZ)) is False  # Sunday
+
+    cfg = _make_config(tmp_path)
+    saturday_ict = datetime(2026, 11, 28, 16, 45, 0, tzinfo=ICT_TZ)  # Saturday 04:45 EST
+    weekday_offhours_ny = datetime(2026, 11, 27, 18, 0, 0, tzinfo=NY_TZ)  # Friday 18:00 EST
+
+    # Neither Notion nor yfinance should be called when outside market hours without --force
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Notion should not be called outside market hours: {request}")
+
+    def _fail_fetcher(_tickers: Any) -> MarketSnapshot:
+        raise AssertionError("yfinance should not be called outside market hours")
+
+    for off_dt in (saturday_ict, weekday_offhours_ny):
+        http_client = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_fail_handler))
+        with NotionSyncClient("ntn_secret", client=http_client, sleep_fn=lambda _: None) as notion:
+            res = run_sync_prices(
+                cfg,
+                dry_run=False,
+                force=False,
+                notion_client=notion,
+                market_fetcher=_fail_fetcher,
+                now_ict=off_dt,
+            )
+        assert res.skipped_market_hours is True
+        assert "--force" in res.skip_reason
+
+    # With force=True on Saturday, sync runs normally
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-schg",
+            ticker="SCHG",
+            asset_type="Equity ETF",
+            status="Active",
+            shares=10.0,
+            cost_usd=300.0,
+            current_price=30.0,
+            value_usd=300.0,
+            value_thb=10050.0,
+        )
+    ]
+    kpi_pages = [
+        _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$0.00", "Cost $0.00"),
+        _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿0", "FX 0.00 THB/USD"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$0.00 (+0.00%)", "0 active holdings"),
+        _notion_kpi_page(4, "kpi-4", "Sync Status", "Offline", "Today +$0.00 (+0.00%)"),
+    ]
+    writes: list[str] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-kpi/query":
+            return httpx.Response(200, json={"results": kpi_pages, "has_more": False})
+        writes.append(request.url.path)
+        return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+
+    force_http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_ok_handler))
+    with NotionSyncClient("ntn_secret", client=force_http, sleep_fn=lambda _: None) as notion:
+        forced_res = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=True,
+            notion_client=notion,
+            market_fetcher=lambda _t: MarketSnapshot(
+                usd_thb=33.70,
+                quotes={"SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294)},
+            ),
+            now_ict=saturday_ict,
+        )
+
+    assert forced_res.skipped_market_hours is False
+    assert forced_res.updated_count == 1
+    assert "/v1/pages/pg-schg" in writes
+    assert "/v1/pages/kpi-4" in writes
+
+
+def test_kpi_card_4_only_updates_when_holding_changed_or_forced(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    market_open_dt = datetime(2026, 11, 27, 22, 45, 0, tzinfo=ICT_TZ)  # Fri 10:45 EST
+
+    # Holding ALREADY matches live quote -> updated_count == 0
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-brkb",
+            ticker="BRK.B",
+            asset_type="Individual Stock",
+            status="Active",
+            shares=2.0,
+            cost_usd=800.0,
+            current_price=450.0,
+            value_usd=900.0,
+            value_thb=30330.0,
+            pl_pct=0.125,
+            daily_pct=0.02,
+        )
+    ]
+    kpi_pages = [
+        _notion_kpi_page(1, "kpi-1", "Total Value (USD)", "$900.00", "Cost $800.00"),
+        _notion_kpi_page(2, "kpi-2", "Total Value (THB)", "฿30,330", "FX 33.70 THB/USD"),
+        _notion_kpi_page(3, "kpi-3", "Unrealized P/L", "+$100.00 (+12.50%)", "1 active holdings"),
+        # Card #4 has an OLD timestamp ("Live · 21:00 ICT") so it WOULD differ if not guarded!
+        _notion_kpi_page(4, "kpi-4", "Sync Status", "Live · 21:00 ICT", "Today +$17.65 (+2.00%)"),
+    ]
+    writes: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-kpi/query":
+            return httpx.Response(200, json={"results": kpi_pages, "has_more": False})
+        writes.append(request.url.path)
+        return httpx.Response(200, json={"id": request.url.path.split("/")[-1]})
+
+    def _same_quote(_t: Any) -> MarketSnapshot:
+        return MarketSnapshot(
+            usd_thb=33.70,
+            quotes={"BRK.B": Quote("BRK.B", "BRK-B", price_usd=450.0, prev_close_usd=450.0 / 1.02, daily_change_pct=0.02)},
+        )
+
+    # Without --force and 0 holdings changed -> KPI Card #4 MUST NOT be patched
+    http1 = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http1, sleep_fn=lambda _: None) as notion:
+        r_no_force = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=False,
+            notion_client=notion,
+            market_fetcher=_same_quote,
+            now_ict=market_open_dt,
+        )
+    assert r_no_force.updated_count == 0
+    assert writes == []
+
+    # With --force and 0 holdings changed -> KPI Card #4 IS patched
+    http2 = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_secret", client=http2, sleep_fn=lambda _: None) as notion:
+        r_force = run_sync_prices(
+            cfg,
+            dry_run=False,
+            force=True,
+            notion_client=notion,
+            market_fetcher=_same_quote,
+            now_ict=market_open_dt,
+        )
+    assert r_force.updated_count == 0
+    assert writes == ["/v1/pages/kpi-4"]
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +746,8 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             shares=10.0,
             cost_usd=300.0,
         ),
-        # Non-US Mutual Fund excluded from US live-price history calculation
+        # Non-US Mutual Fund & Gold Active rows: NOT fetched from yfinance,
+        # but their existing Value ($), Value (฿), and Cost ($) ARE included in daily snapshot totals!
         _notion_holding_page(
             page_id="pg-mf",
             ticker="KKP NDQ100-UH-E",
@@ -540,11 +755,34 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             status="Active",
             shares=50.0,
             cost_usd=500.0,
+            value_usd=550.0,
+            value_thb=18500.0,
+        ),
+        _notion_holding_page(
+            page_id="pg-gold",
+            ticker="GOLD",
+            asset_type="Gold",
+            status="Active",
+            shares=1.0,
+            cost_usd=200.0,
+            value_usd=250.0,
+            value_thb=8400.0,
+        ),
+        # Closed row MUST be excluded from totals
+        _notion_holding_page(
+            page_id="pg-closed",
+            ticker="NVDA",
+            asset_type="Individual Stock",
+            status="Closed",
+            cost_usd=999.0,
+            value_usd=999.0,
+            value_thb=33000.0,
         ),
     ]
 
     history_pages: list[dict[str, Any]] = []
     writes: list[tuple[str, str, dict[str, Any]]] = []
+    fetched_tickers: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/databases/db-holdings/query":
@@ -557,11 +795,19 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             return httpx.Response(200, json={"id": "hist-2026-11-28"})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    def _fake_fetcher(_tickers: Any) -> MarketSnapshot:
+    def _fake_fetcher(tickers: Any) -> MarketSnapshot:
+        fetched_tickers.clear()
+        fetched_tickers.extend(list(tickers))
         return MarketSnapshot(
             usd_thb=34.0,
             quotes={"SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294)},
         )
+
+    # Expected full-portfolio totals:
+    # Value USD = 350 (SCHG) + 550 (MF) + 250 (GOLD) = 1,150.0
+    # Value THB = 11,900 (SCHG) + 18,500 (MF) + 8,400 (GOLD) = 38,800.0
+    # Cost USD  = 300 (SCHG) + 500 (MF) + 200 (GOLD) = 1,000.0
+    # P/L USD   = +150.0, P/L % = 0.15, active_holdings = 3
 
     # 1. Dry-run when snapshot does not exist -> WOULD_CREATE, 0 writes
     http1 = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
@@ -573,10 +819,14 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             notion_client=notion,
             market_fetcher=_fake_fetcher,
         )
+    assert fetched_tickers == ["SCHG"]
     assert r_dry.action == "WOULD_CREATE"
-    assert r_dry.value_usd == pytest.approx(350.0)
-    assert r_dry.value_thb == pytest.approx(350.0 * 34.0)
-    assert r_dry.pl_usd == pytest.approx(50.0)
+    assert r_dry.active_holdings == 3
+    assert r_dry.value_usd == pytest.approx(1150.0)
+    assert r_dry.value_thb == pytest.approx(38800.0)
+    assert r_dry.cost_usd == pytest.approx(1000.0)
+    assert r_dry.pl_usd == pytest.approx(150.0)
+    assert r_dry.pl_pct == pytest.approx(0.15)
     assert writes == []
 
     # 2. Live run -> CREATED
@@ -594,7 +844,11 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     created_props = writes[0][2]["properties"]
     assert created_props["Snapshot"]["title"][0]["text"]["content"] == "2026-11-28"
     assert created_props["Date"]["date"]["start"] == "2026-11-28"
-    assert created_props["Value USD"]["number"] == pytest.approx(350.0)
+    assert created_props["Value USD"]["number"] == pytest.approx(1150.0)
+    assert created_props["Value THB"]["number"] == pytest.approx(38800.0)
+    assert created_props["Cost USD"]["number"] == pytest.approx(1000.0)
+    assert created_props["P/L USD"]["number"] == pytest.approx(150.0)
+    assert created_props["P/L %"]["number"] == pytest.approx(0.15)
     assert created_props["USD/THB"]["number"] == pytest.approx(34.0)
 
     # 3. Re-run with same existing snapshot -> UNCHANGED (diff-skipped, 0 new writes)
@@ -604,11 +858,11 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             "properties": {
                 "Snapshot": {"type": "title", "title": [{"plain_text": "2026-11-28"}]},
                 "Date": {"type": "date", "date": {"start": "2026-11-28"}},
-                "Value USD": {"type": "number", "number": 350.0},
-                "Value THB": {"type": "number", "number": 11900.0},
-                "Cost USD": {"type": "number", "number": 300.0},
-                "P/L USD": {"type": "number", "number": 50.0},
-                "P/L %": {"type": "number", "number": round(50.0 / 300.0, 6)},
+                "Value USD": {"type": "number", "number": 1150.0},
+                "Value THB": {"type": "number", "number": 38800.0},
+                "Cost USD": {"type": "number", "number": 1000.0},
+                "P/L USD": {"type": "number", "number": 150.0},
+                "P/L %": {"type": "number", "number": 0.15},
                 "USD/THB": {"type": "number", "number": 34.0},
             },
         }

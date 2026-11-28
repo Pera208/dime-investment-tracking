@@ -72,9 +72,13 @@ def run_sync_history(
     with notion_ctx as notion:
         all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
         eligible_pages = [p for p in all_pages if is_eligible_for_price_sync(p)]
+        non_us_active_pages = [
+            p for p in all_pages if p.status == "Active" and not is_eligible_for_price_sync(p)
+        ]
         snapshot = fetch_fn([p.ticker for p in eligible_pages])
 
         total_value_usd = 0.0
+        total_value_thb = 0.0
         total_cost_usd = 0.0
         active_counted = 0
 
@@ -82,18 +86,28 @@ def run_sync_history(
             quote = snapshot.quotes.get(page.ticker)
             if quote is None:
                 logger.warning(
-                    "No Yahoo Finance quote returned for %s during history sync; using existing Value ($).",
+                    "No Yahoo Finance quote returned for %s during history sync; using existing values.",
                     page.ticker,
                 )
                 value_usd = page.value_usd
+                value_thb = page.value_thb
             else:
                 value_usd = page.current_shares * quote.price_usd
+                value_thb = value_usd * snapshot.usd_thb
 
             total_value_usd += value_usd
+            total_value_thb += value_thb
             total_cost_usd += page.cost_usd
             active_counted += 1
 
-        total_value_thb = total_value_usd * snapshot.usd_thb
+        # Include existing Value ($), Value (฿), and Cost ($) from all other Active non-US rows
+        # (e.g., Mutual Fund, Gold, DR, Crypto, Cash) so daily snapshots match the full dashboard.
+        for non_us in non_us_active_pages:
+            total_value_usd += non_us.value_usd
+            total_value_thb += non_us.value_thb
+            total_cost_usd += non_us.cost_usd
+            active_counted += 1
+
         pl_usd = total_value_usd - total_cost_usd
         pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
 

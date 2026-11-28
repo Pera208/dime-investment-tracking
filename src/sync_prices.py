@@ -14,9 +14,10 @@ import logging
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
+from zoneinfo import ZoneInfo
 
 from src.config import Config, load_config
 from src.ledger import HoldingRecord, Ledger
@@ -33,6 +34,17 @@ from src.notion_sync import (
 logger = logging.getLogger(__name__)
 
 ICT_TZ = timezone(timedelta(hours=7))
+NY_TZ = ZoneInfo("America/New_York")
+NY_MARKET_OPEN = dt_time(9, 30)
+NY_MARKET_CLOSE = dt_time(16, 30)
+
+
+def is_ny_market_hours(now_dt: datetime) -> bool:
+    """Return True iff ``now_dt`` falls within Mon–Fri 09:30–16:30 America/New_York."""
+    ny_now = now_dt.astimezone(NY_TZ)
+    if ny_now.weekday() >= 5:  # 5=Saturday, 6=Sunday
+        return False
+    return NY_MARKET_OPEN <= ny_now.time() <= NY_MARKET_CLOSE
 
 
 @dataclass(frozen=True)
@@ -66,9 +78,13 @@ class PriceSyncResult:
     dry_run: bool
     usd_thb: float
     synced_at_ict: str
+    skipped_market_hours: bool = False
+    skip_reason: str = ""
     positions: list[PricedPosition] = field(default_factory=list)
     updated_count: int = 0
     unchanged_count: int = 0
+    active_holdings_count: int = 0
+    non_us_active_count: int = 0
     skipped_ineligible_tickers: list[str] = field(default_factory=list)
     missing_quote_tickers: list[str] = field(default_factory=list)
     kpi_updated_count: int = 0
@@ -155,17 +171,40 @@ def run_sync_prices(
     config: Config,
     *,
     dry_run: bool = False,
+    force: bool = False,
     db_path: str | Path | None = None,
     notion_client: NotionSyncClient | None = None,
     market_fetcher: Callable[[Iterable[str]], MarketSnapshot] | None = None,
     now_ict: datetime | None = None,
 ) -> PriceSyncResult:
-    """Fetch live US prices & USD/THB and update eligible Notion holdings + KPI cards."""
-    if not config.notion_holdings_db_id:
-        raise ValueError("Missing NOTION_HOLDINGS_DB_ID in environment / .env.")
+    """Fetch live US prices & USD/THB and update eligible Notion holdings + KPI cards.
 
+    Skips cleanly outside NY market hours (Mon–Fri 09:30–16:30 America/New_York)
+    unless ``force=True``. Only fetches/patches US equity/ETF rows, while aggregating
+    existing ``Value ($)``, ``Value (฿)``, and ``Cost ($)`` from all other active
+    non-US holdings into KPI totals.
+    """
     sync_time = (now_ict or datetime.now(ICT_TZ)).astimezone(ICT_TZ)
     sync_iso = sync_time.isoformat(timespec="seconds")
+
+    if not force and not is_ny_market_hours(sync_time):
+        ny_now = sync_time.astimezone(NY_TZ)
+        reason = (
+            f"Outside NY market hours (Mon–Fri 09:30–16:30 ET; "
+            f"current NY time: {ny_now.strftime('%a %Y-%m-%d %H:%M %Z')}). "
+            f"Pass --force to override."
+        )
+        logger.info("Skipping price sync: %s", reason)
+        return PriceSyncResult(
+            dry_run=dry_run,
+            usd_thb=0.0,
+            synced_at_ict=sync_iso,
+            skipped_market_hours=True,
+            skip_reason=reason,
+        )
+
+    if not config.notion_holdings_db_id:
+        raise ValueError("Missing NOTION_HOLDINGS_DB_ID in environment / .env.")
 
     target_db = Path(db_path) if db_path is not None else config.db_path
     local_holdings = _load_local_holdings_map(
@@ -184,12 +223,15 @@ def run_sync_prices(
         all_pages = notion.fetch_holdings(config.notion_holdings_db_id)
 
         eligible_pages: list[NotionHoldingPage] = []
+        non_us_active_pages: list[NotionHoldingPage] = []
         skipped_ineligible: list[str] = []
         for page in all_pages:
             if is_eligible_for_price_sync(page):
                 eligible_pages.append(page)
             else:
                 skipped_ineligible.append(page.ticker or page.page_id)
+                if page.status == "Active":
+                    non_us_active_pages.append(page)
 
         snapshot = fetch_fn([p.ticker for p in eligible_pages])
         result = PriceSyncResult(
@@ -205,7 +247,15 @@ def run_sync_prices(
         for page in eligible_pages:
             quote = snapshot.quotes.get(page.ticker)
             if quote is None:
-                logger.warning("No Yahoo Finance quote returned for %s; skipping.", page.ticker)
+                logger.warning(
+                    "No Yahoo Finance quote returned for %s; using existing values in totals.",
+                    page.ticker,
+                )
+                result.total_value_usd += page.value_usd
+                result.total_value_thb += page.value_thb
+                result.total_cost_usd += page.cost_usd
+                prev_portfolio_value_usd += page.value_usd
+                result.active_holdings_count += 1
                 continue
 
             local_h = local_holdings.get(page.ticker)
@@ -267,6 +317,7 @@ def run_sync_prices(
             result.total_value_thb += value_thb
             result.total_cost_usd += cost_usd
             result.today_change_usd += today_change_usd
+            result.active_holdings_count += 1
 
             result.positions.append(
                 PricedPosition(
@@ -291,6 +342,16 @@ def run_sync_prices(
                 )
             )
 
+        # Include existing Value ($), Value (฿), and Cost ($) from all other Active non-US rows
+        # (e.g., Mutual Fund, Gold, DR, Crypto, Cash) without ever patching those rows.
+        for non_us in non_us_active_pages:
+            result.total_value_usd += non_us.value_usd
+            result.total_value_thb += non_us.value_thb
+            result.total_cost_usd += non_us.cost_usd
+            prev_portfolio_value_usd += non_us.value_usd
+            result.active_holdings_count += 1
+            result.non_us_active_count += 1
+
         result.total_pl_usd = result.total_value_usd - result.total_cost_usd
         result.total_pl_pct = (
             (result.total_pl_usd / result.total_cost_usd) if result.total_cost_usd > 0 else 0.0
@@ -311,7 +372,7 @@ def run_sync_prices(
                 total_pl_usd=result.total_pl_usd,
                 total_pl_pct=result.total_pl_pct,
                 usd_thb=result.usd_thb,
-                active_count=len(result.positions),
+                active_count=result.active_holdings_count,
                 today_change_usd=result.today_change_usd,
                 today_change_pct=result.today_change_pct,
                 now_ict=sync_time,
@@ -321,6 +382,9 @@ def run_sync_prices(
                 card = kpi_pages.get(order)
                 if card is None:
                     logger.warning("KPI Card row with Order=%d not found in Notion.", order)
+                    continue
+                if order == 4 and result.updated_count == 0 and not force:
+                    result.kpi_unchanged_count += 1
                     continue
                 metric, val_str, detail_str = kpi_specs[order]
                 desired_kpi = build_kpi_card_properties(
@@ -342,18 +406,28 @@ def run_sync_prices(
 
 def format_price_sync_summary(result: PriceSyncResult) -> str:
     mode = "DRY-RUN (no Notion writes)" if result.dry_run else "LIVE (patched to Notion)"
+    if result.skipped_market_hours:
+        return "\n".join(
+            [
+                f"=== Dime! Live Price Sync [{mode}] ===",
+                f"SKIPPED: {result.skip_reason}",
+            ]
+        )
+
     lines = [
         f"=== Dime! Live Price Sync [{mode}] ===",
         f"Synced at: {result.synced_at_ict} | USD/THB: {result.usd_thb:.4f}",
         (
-            f"Holdings updated: {result.updated_count} | "
+            f"US Holdings updated: {result.updated_count} | "
             f"Unchanged (diff-skipped): {result.unchanged_count} | "
+            f"Active non-US included in totals: {result.non_us_active_count} | "
             f"Skipped (non-US/Closed): {len(result.skipped_ineligible_tickers)} | "
             f"Missing quotes: {len(result.missing_quote_tickers)}"
         ),
         (
             f"KPI Cards updated: {result.kpi_updated_count} | "
-            f"Unchanged: {result.kpi_unchanged_count}"
+            f"Unchanged: {result.kpi_unchanged_count} | "
+            f"Total Active Holdings: {result.active_holdings_count}"
         ),
         (
             f"Portfolio: ${result.total_value_usd:,.2f} (฿{result.total_value_thb:,.0f}) | "
@@ -393,6 +467,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Compute prices and KPI updates without writing to Notion.",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run outside NY market hours (Mon–Fri 09:30–16:30 ET) and refresh KPI Card #4.",
+    )
+    parser.add_argument(
         "--db",
         type=Path,
         default=None,
@@ -405,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = build_arg_parser().parse_args(argv)
     config = load_config()
-    result = run_sync_prices(config, dry_run=args.dry_run, db_path=args.db)
+    result = run_sync_prices(config, dry_run=args.dry_run, force=args.force, db_path=args.db)
     print(format_price_sync_summary(result))
     return 0
 

@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS holdings (
 - `Last Synced` (date)
 - `Trade Logs` (relation → `Dime Trade Logs`)
 
-> **Asset Type Guard:** `sync_prices.py` MUST ONLY update rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`. Never touch `Mutual Fund`, `DR`, `Gold`, `Crypto`, or `Cash`.
+> **Asset Type Guard:** `sync_prices.py` MUST ONLY fetch prices and patch rows where `Status == "Active"` AND `Asset Type` is in `{"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`. Never touch `Mutual Fund`, `DR`, `Gold`, `Crypto`, or `Cash`. However, when computing portfolio totals (`total_value_usd`, `total_value_thb`, `total_cost_usd`, `active_count`) for `Dime KPI Cards` and `Dime Portfolio History`, both `sync_prices.py` and `sync_history.py` MUST also include existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-US rows so KPI totals and daily snapshots match the full Notion dashboard.
 
 ### `Dime Trade Logs` (`NOTION_TRADES_DB_ID`)
 - `Name` (title) — e.g. `BUY SCHG · 2026-11-17`
@@ -205,6 +205,7 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 ## 7. Engineering & API Constraints
 
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
+- **NY Market-Hours Guard:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed or `--force` is set.
 - **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`.
 - **Dry-Run Flag:** Every sync script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `backfill.py`) must support `--dry-run` so changes can be audited before writing to Notion.
 
@@ -254,4 +255,12 @@ Update the 4 existing rows matched by `Order` (`1..4`):
   - `sync_prices.py` strictly guards updates to `Status == "Active"` AND `Asset Type in {"Individual Stock", "Equity ETF", "Bond / Cash ETF"}`, computes zero-drift `Value ($)`, `Value (฿)`, `P/L %`, `Daily %`, `Last Synced`, plus Stock/FX P/L decomposition, and updates the 4 rows in `Dime KPI Cards` (`Order 1..4`).
   - `sync_history.py` upserts one daily snapshot row (`Snapshot = YYYY-MM-DD`) into `Dime Portfolio History` with `--dry-run` and diff-skip.
 - **Verification:** All 27 `pytest` tests pass locally (mocked `yfinance`, `httpx`, and `imaplib` — covering `BRK.B` → `BRK-B`, non-US Asset Type guard, HTTP 429 retry, diff-skip, `--dry-run` zero writes, header-first IMAP skipping, and 0-PDF/0-trade guard; zero live Gmail/Notion calls).
+
+### 2026-11-28 — Milestone 3 Audit Fixes (`sync_prices.py` & `sync_history.py`)
+- **NY Market-Hours & KPI #4 Guard (`src/sync_prices.py`):**
+  - Added `is_ny_market_hours()` using `zoneinfo.ZoneInfo("America/New_York")`: skips cleanly (zero Notion/yfinance calls) outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed.
+  - Guarded KPI Card #4 (`Sync Status`) so it only patches when `updated_count > 0` or `--force` is set.
+- **Full-Portfolio Totals (`src/sync_prices.py` & `src/sync_history.py`):**
+  - Kept the strict US Asset Type guard for fetching/patching prices, while aggregating existing `Value ($)`, `Value (฿)`, and `Cost ($)` from all other `Status == "Active"` non-US rows (e.g., `Mutual Fund`, `Gold`, `DR`, `Crypto`, `Cash`) into `Dime KPI Cards` and `Dime Portfolio History` totals (`Closed` rows remain excluded).
+- **Verification:** Expanded `tests/test_market_and_notion.py` with NY market-hours guard (`--force` vs weekend/off-hours), KPI Card #4 change guard, and non-US active aggregation in both KPI Cards & Portfolio History (all 29 `pytest` tests passing locally).
 

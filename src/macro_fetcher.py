@@ -42,10 +42,6 @@ BROWSER_HTML_HEADERS: dict[str, str] = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
-FRED_API_HEADERS: dict[str, str] = {
-    "User-Agent": "dime-investment-tracking/1.0",
-    "Accept": "application/json",
-}
 
 _API_KEY_PARAM_RE = re.compile(r"(api_key=)[^&\s'\"]+", re.IGNORECASE)
 
@@ -506,7 +502,6 @@ def fetch_macro_events(
                         "file_type": "json",
                         "api_key": clean_fred_key,
                     },
-                    headers=FRED_API_HEADERS,
                 )
                 resp_fred.raise_for_status()
                 parsed_fred_cpi = parse_fred_cpi_json(resp_fred.json())

@@ -1191,7 +1191,7 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
         encoding="utf-8",
     )
 
-    # 1. FRED succeeds -> sends clean API headers (no Chrome/text-html), merges on top of static_cpi
+    # 1. FRED succeeds -> uses default python-httpx headers (no custom/Chrome UA), merges on top of static_cpi
     #    (live FRED overrides overlapping key while retaining next-year static Jan 2027 rollover date)
     def _fred_ok(request: httpx.Request) -> httpx.Response:
         base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
@@ -1212,10 +1212,7 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
             )
         raise AssertionError(f"Should not have requested {request.url}")
 
-    with httpx.Client(
-        transport=httpx.MockTransport(_fred_ok),
-        headers={"User-Agent": "Chrome/131-should-be-overridden", "Accept": "text/html"},
-    ) as http_ok:
+    with httpx.Client(transport=httpx.MockTransport(_fred_ok)) as http_ok:
         events = fetch_macro_events(
             macro_calendar_path=static_cal_path,
             use_live=True,
@@ -1232,8 +1229,8 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
         "file_type": "json",
         "api_key": secret_key,
     }
-    assert seen_fred_headers["user-agent"] == "dime-investment-tracking/1.0"
-    assert seen_fred_headers["accept"] == "application/json"
+    assert seen_fred_headers["user-agent"].startswith("python-httpx/")
+    assert "text/html" not in seen_fred_headers.get("accept", "")
 
     by_event_key = {e.event_key: e for e in events}
     # Overlapping key: live FRED entry takes precedence over static placeholder

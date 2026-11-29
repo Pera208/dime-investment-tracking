@@ -37,6 +37,15 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+BROWSER_HTML_HEADERS: dict[str, str] = {
+    "User-Agent": DEFAULT_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+FRED_API_HEADERS: dict[str, str] = {
+    "User-Agent": "dime-investment-tracking/1.0",
+    "Accept": "application/json",
+}
 
 _API_KEY_PARAM_RE = re.compile(r"(api_key=)[^&\s'\"]+", re.IGNORECASE)
 
@@ -458,11 +467,6 @@ def fetch_macro_events(
     http = client or httpx.Client(
         timeout=timeout,
         follow_redirects=True,
-        headers={
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
     )
 
     fomc_events: list[RawMacroEvent] = []
@@ -471,7 +475,7 @@ def fetch_macro_events(
     try:
         # 1. Federal Reserve FOMC Calendar
         try:
-            resp_fed = http.get(FED_FOMC_URL)
+            resp_fed = http.get(FED_FOMC_URL, headers=BROWSER_HTML_HEADERS)
             resp_fed.raise_for_status()
             parsed_fomc = parse_fed_fomc_html(resp_fed.text)
             if parsed_fomc:
@@ -502,11 +506,15 @@ def fetch_macro_events(
                         "file_type": "json",
                         "api_key": clean_fred_key,
                     },
+                    headers=FRED_API_HEADERS,
                 )
                 resp_fred.raise_for_status()
                 parsed_fred_cpi = parse_fred_cpi_json(resp_fred.json())
                 if parsed_fred_cpi:
-                    cpi_events = parsed_fred_cpi
+                    merged_cpi = {e.event_key: e for e in static_cpi}
+                    for ev in parsed_fred_cpi:
+                        merged_cpi[ev.event_key] = ev
+                    cpi_events = list(merged_cpi.values())
                 else:
                     logger.warning(
                         "Parsed 0 CPI dates from FRED release/dates (release_id=%d); falling back to BLS.",
@@ -521,7 +529,7 @@ def fetch_macro_events(
 
         if not cpi_events:
             try:
-                resp_bls = http.get(BLS_CPI_URL)
+                resp_bls = http.get(BLS_CPI_URL, headers=BROWSER_HTML_HEADERS)
                 resp_bls.raise_for_status()
                 parsed_cpi = parse_bls_cpi_html(resp_bls.text)
                 if parsed_cpi:

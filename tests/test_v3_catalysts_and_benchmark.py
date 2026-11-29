@@ -1167,8 +1167,32 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
     secret_key = "SUPER_SECRET_FRED_KEY_987654321"
     requested_urls: list[str] = []
     seen_fred_params: dict[str, str] = {}
+    seen_fred_headers: dict[str, str] = {}
 
-    # 1. FRED succeeds -> uses FRED CPI dates, never calls BLS, sends exact query params
+    # Custom static calendar with an overlapping 2026-12-10 entry and a next-year 2027-01-13 entry
+    static_cal_path = tmp_path / "macro_calendar.json"
+    static_cal_path.write_text(
+        json.dumps(
+            [
+                {
+                    "date": "2026-12-10",
+                    "event": "Static Overridden CPI",
+                    "details": "Static placeholder details",
+                    "event_key": "MACRO:CPI:2026-12-10",
+                },
+                {
+                    "date": "2027-01-13",
+                    "event": "US CPI Release (Dec 2026)",
+                    "details": "BLS Consumer Price Index for December 2026 (08:30 ET)",
+                    "event_key": "MACRO:CPI:2027-01-13",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. FRED succeeds -> sends clean API headers (no Chrome/text-html), merges on top of static_cpi
+    #    (live FRED overrides overlapping key while retaining next-year static Jan 2027 rollover date)
     def _fred_ok(request: httpx.Request) -> httpx.Response:
         base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
         requested_urls.append(base)
@@ -1176,19 +1200,28 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
         if base == FRED_CPI_RELEASE_DATES_URL:
             seen_fred_params.update(dict(request.url.params))
+            seen_fred_headers.update({k.lower(): v for k, v in request.headers.items()})
             return httpx.Response(
                 200,
                 json={
                     "release_dates": [
+                        {"release_id": 10, "date": "2026-12-10"},
                         {"release_id": 10, "date": "2026-12-11"},
-                        {"release_id": 10, "date": "2027-01-14"},
                     ]
                 },
             )
         raise AssertionError(f"Should not have requested {request.url}")
 
-    with httpx.Client(transport=httpx.MockTransport(_fred_ok)) as http_ok:
-        events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_ok)
+    with httpx.Client(
+        transport=httpx.MockTransport(_fred_ok),
+        headers={"User-Agent": "Chrome/131-should-be-overridden", "Accept": "text/html"},
+    ) as http_ok:
+        events = fetch_macro_events(
+            macro_calendar_path=static_cal_path,
+            use_live=True,
+            fred_api_key=secret_key,
+            client=http_ok,
+        )
 
     assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL]
     assert seen_fred_params == {
@@ -1199,9 +1232,17 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
         "file_type": "json",
         "api_key": secret_key,
     }
-    keys = {e.event_key for e in events}
-    assert "MACRO:CPI:2026-12-11" in keys
-    assert "MACRO:CPI:2027-01-14" in keys
+    assert seen_fred_headers["user-agent"] == "dime-investment-tracking/1.0"
+    assert seen_fred_headers["accept"] == "application/json"
+
+    by_event_key = {e.event_key: e for e in events}
+    # Overlapping key: live FRED entry takes precedence over static placeholder
+    assert by_event_key["MACRO:CPI:2026-12-10"].event == "US CPI Release (Nov 2026)"
+    assert "November 2026" in by_event_key["MACRO:CPI:2026-12-10"].details
+    # New live FRED date included
+    assert "MACRO:CPI:2026-12-11" in by_event_key
+    # Next-year static rollover date retained even though FRED hasn't published 2027 yet
+    assert "MACRO:CPI:2027-01-13" in by_event_key
 
     # 2. FRED fails (HTTP 400 with api_key in URL) -> falls back to BLS HTML & NEVER leaks api_key in logs
     requested_urls.clear()

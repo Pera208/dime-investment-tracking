@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -100,6 +101,35 @@ def build_external_icon(url: str) -> dict[str, Any]:
     return {"type": "external", "external": {"url": url}}
 
 
+def build_emoji_icon(emoji: str) -> dict[str, Any]:
+    return {"type": "emoji", "emoji": emoji}
+
+
+def normalize_notion_icon(raw_icon: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize a Notion page icon payload for safe reuse with the Notion API.
+
+    - Preserves ``external`` icons with a non-empty URL.
+    - Preserves ``emoji`` icons with a non-empty emoji string.
+    - Ignores Notion-hosted ``file`` icons (their S3 URLs expire and cannot be re-submitted).
+    """
+    if not isinstance(raw_icon, Mapping):
+        return None
+    icon_type = raw_icon.get("type")
+    if icon_type == "external":
+        ext = raw_icon.get("external")
+        if isinstance(ext, Mapping):
+            url = str(ext.get("url") or "").strip()
+            if url:
+                return {"type": "external", "external": {"url": url}}
+        return None
+    if icon_type == "emoji":
+        emoji = str(raw_icon.get("emoji") or "").strip()
+        if emoji:
+            return {"type": "emoji", "emoji": emoji}
+        return None
+    return None
+
+
 def extract_property_value(prop: Mapping[str, Any] | None) -> Any:
     """Extract a plain Python value from a Notion page property object."""
     if not prop:
@@ -146,7 +176,45 @@ def extract_property_value(prop: Mapping[str, Any] | None) -> Any:
     return None
 
 
-def _normalize_for_diff(prop_name: str, value: Any, rounding: Mapping[str, int]) -> Any:
+def _normalize_iso_date_value(value: str) -> Any:
+    """Normalize ISO date vs ISO datetime strings for Notion diff comparisons.
+
+    - Date-only strings (``YYYY-MM-DD``) remain distinct from ISO datetimes so existing
+      date-only rows get upgraded when a timestamp is added.
+    - Timezone-aware ISO datetimes (e.g., ``2026-12-09T14:00:00.000-05:00`` vs
+      ``2026-12-09T19:00:00.000Z`` vs ``2026-12-09T14:00:00-05:00``) normalize to the same
+      UTC instant (second precision) so subsequent runs diff-skip cleanly without thrashing.
+    """
+    text = value.strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return ("date", text)
+    if "T" in text:
+        try:
+            iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.fromisoformat(iso_candidate)
+            if dt.tzinfo is not None:
+                return ("datetime", dt.astimezone(timezone.utc).replace(microsecond=0).isoformat())
+            return ("datetime_naive", dt.replace(microsecond=0).isoformat())
+        except ValueError:
+            return text
+    return text
+
+
+def _is_date_property(prop: Mapping[str, Any] | None) -> bool:
+    if not isinstance(prop, Mapping):
+        return False
+    return prop.get("type") == "date" or "date" in prop
+
+
+def _normalize_for_diff(
+    prop_name: str,
+    value: Any,
+    rounding: Mapping[str, int],
+    *,
+    is_date: bool = False,
+) -> Any:
+    if is_date and isinstance(value, str):
+        return _normalize_iso_date_value(value)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         decimals = rounding.get(prop_name, 4)
         return round(float(value), decimals)
@@ -177,11 +245,13 @@ def diff_notion_properties(
         if name in READ_ONLY_HOLDING_PROPERTIES:
             continue
 
-        existing_val = extract_property_value(existing_properties.get(name))
+        existing_prop = existing_properties.get(name)
+        existing_val = extract_property_value(existing_prop)
         desired_val = extract_property_value(desired_prop)
+        is_date_prop = _is_date_property(desired_prop) or _is_date_property(existing_prop)
 
-        norm_existing = _normalize_for_diff(name, existing_val, rounding)
-        norm_desired = _normalize_for_diff(name, desired_val, rounding)
+        norm_existing = _normalize_for_diff(name, existing_val, rounding, is_date=is_date_prop)
+        norm_desired = _normalize_for_diff(name, desired_val, rounding, is_date=is_date_prop)
 
         if norm_existing != norm_desired:
             changed[name] = desired_prop
@@ -217,6 +287,7 @@ class NotionHoldingPage:
     value_usd: float
     value_thb: float
     properties: Mapping[str, Any]
+    icon: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +314,7 @@ def parse_holding_page(page: Mapping[str, Any]) -> NotionHoldingPage:
         value_usd=float(extract_property_value(props.get("Value ($)")) or 0.0),
         value_thb=float(extract_property_value(props.get("Value (฿)")) or 0.0),
         properties=props,
+        icon=normalize_notion_icon(page.get("icon")),
     )
 
 
@@ -664,15 +736,23 @@ class NotionSyncClient:
     def update_page(
         self,
         page_id: str,
-        properties: Mapping[str, Any],
+        properties: Mapping[str, Any] | None = None,
+        *,
+        icon: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        clean_props = {
-            k: v for k, v in properties.items() if k not in READ_ONLY_HOLDING_PROPERTIES
-        }
+        body: dict[str, Any] = {}
+        if properties:
+            clean_props = {
+                k: v for k, v in properties.items() if k not in READ_ONLY_HOLDING_PROPERTIES
+            }
+            if clean_props:
+                body["properties"] = clean_props
+        if icon is not None:
+            body["icon"] = dict(icon)
         return self._request(
             "PATCH",
             f"/pages/{page_id}",
-            json_body={"properties": clean_props},
+            json_body=body,
             is_write=True,
         )
 

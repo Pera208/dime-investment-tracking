@@ -6,13 +6,18 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
+
+NY_TZ = ZoneInfo("America/New_York")
+BMO_CUTOFF_ET = dt_time(9, 30)
+AMC_CUTOFF_ET = dt_time(16, 0)
 
 FX_TICKER = "USDTHB=X"
 GOLD_TICKER = "GC=F"
@@ -76,6 +81,7 @@ class TickerCalendar:
     dividend_date: date | None = None
     eps_estimate: float | None = None
     revenue_estimate: float | None = None
+    earnings_timing: str | None = None  # "BMO" | "AMC" | None (only when confirmed non-midnight ET)
 
 
 def to_yahoo_ticker(ticker: str) -> str:
@@ -305,6 +311,108 @@ def _normalize_calendar_mapping(cal_obj: Any) -> dict[str, Any]:
     return {}
 
 
+def _coerce_calendar_datetime_et(raw: Any) -> datetime | None:
+    """Convert a timestamp-bearing value (datetime, pd.Timestamp, ISO datetime, epoch) to ET."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    dt_val: datetime | None = None
+    if isinstance(raw, datetime):
+        dt_val = raw
+    elif isinstance(raw, date):
+        # Plain date without a time component is unconfirmed
+        return None
+    elif hasattr(raw, "to_pydatetime"):
+        try:
+            py_val = raw.to_pydatetime()
+            if isinstance(py_val, datetime):
+                dt_val = py_val
+        except Exception:
+            return None
+    elif isinstance(raw, (int, float)):
+        if raw != raw or raw <= 0:
+            return None
+        try:
+            dt_val = datetime.fromtimestamp(float(raw), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        text = str(raw).strip()
+        if not text or "T" not in text and " " not in text:
+            return None
+        try:
+            iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt_val = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            return None
+
+    if dt_val is None:
+        return None
+    if dt_val.tzinfo is None:
+        return dt_val.replace(tzinfo=NY_TZ)
+    return dt_val.astimezone(NY_TZ)
+
+
+def _classify_et_earnings_timing(et_dt: datetime) -> str | None:
+    """Classify a confirmed non-midnight ET earnings timestamp as BMO (<09:30) or AMC (>=16:00)."""
+    t = et_dt.time()
+    if t.hour == 0 and t.minute == 0 and t.second == 0:
+        return None
+    if t < BMO_CUTOFF_ET:
+        return "BMO"
+    if t >= AMC_CUTOFF_ET:
+        return "AMC"
+    return None
+
+
+def _iter_raw_timestamps(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, date, datetime, int, float)):
+        return [raw]
+    if hasattr(raw, "to_pydatetime"):
+        return [raw]
+    if isinstance(raw, Iterable):
+        return list(raw)
+    return []
+
+
+def _detect_earnings_timing(
+    ticker_obj: Any,
+    cal: Mapping[str, Any],
+    target_date: date,
+) -> str | None:
+    """Detect confirmed BMO/AMC timing matching ``target_date`` from calendar or ``.earnings_dates``."""
+    candidates: list[Any] = []
+    candidates.extend(_iter_raw_timestamps(cal.get("Earnings Date")))
+
+    for raw_ts in candidates:
+        et_dt = _coerce_calendar_datetime_et(raw_ts)
+        if et_dt is not None and et_dt.date() == target_date:
+            timing = _classify_et_earnings_timing(et_dt)
+            if timing is not None:
+                return timing
+
+    # Check yf.Ticker(sym).earnings_dates DataFrame index when available
+    try:
+        ed_obj = getattr(ticker_obj, "earnings_dates", None)
+    except Exception:
+        ed_obj = None
+
+    if ed_obj is not None:
+        ed_index = getattr(ed_obj, "index", None)
+        ts_iterable = ed_index if ed_index is not None else (
+            ed_obj if isinstance(ed_obj, Iterable) and not isinstance(ed_obj, (str, bytes, Mapping)) else ()
+        )
+        for raw_ts in ts_iterable:
+            et_dt = _coerce_calendar_datetime_et(raw_ts)
+            if et_dt is not None and et_dt.date() == target_date:
+                timing = _classify_et_earnings_timing(et_dt)
+                if timing is not None:
+                    return timing
+
+    return None
+
+
 def fetch_ticker_calendar(
     ticker: str,
     *,
@@ -320,7 +428,8 @@ def fetch_ticker_calendar(
     factory = ticker_factory or yf.Ticker
 
     try:
-        raw_calendar = factory(yahoo_sym).calendar
+        ticker_obj = factory(yahoo_sym)
+        raw_calendar = ticker_obj.calendar
     except Exception as exc:
         logger.warning(
             "Failed to fetch yfinance calendar for %s (%s): %s",
@@ -346,6 +455,10 @@ def fetch_ticker_calendar(
     if not earnings_dates and ex_dividend_date is None:
         return None
 
+    earnings_timing: str | None = None
+    if earnings_dates:
+        earnings_timing = _detect_earnings_timing(ticker_obj, cal, earnings_dates[0])
+
     return TickerCalendar(
         ticker=clean,
         yahoo_ticker=yahoo_sym,
@@ -354,6 +467,7 @@ def fetch_ticker_calendar(
         dividend_date=dividend_date,
         eps_estimate=eps_estimate,
         revenue_estimate=revenue_estimate,
+        earnings_timing=earnings_timing,
     )
 
 

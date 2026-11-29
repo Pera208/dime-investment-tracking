@@ -247,8 +247,9 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
 - `Date` (date) — ISO `YYYY-MM-DD`
 - `Type` (select) — `Earnings`, `Ex-Dividend`, `Macro`
 - `Ticker` (relation → `Dime Investment` — set for stock/ETF events, omitted for Macro)
-- `Details` (rich_text) — EPS/revenue estimates, dividend pay date, or macro release note
+- `Details` (rich_text) — EPS/revenue estimates (prefixed with `BMO` / `AMC` when confirmed), dividend pay date, or macro release note
 - `Event Key` (rich_text) — deterministic key (e.g., `EARNINGS:NVDA:2027-02-26`, `EXDIV:JAAA:2026-12-01`, `MACRO:FOMC:2026-12-09`)
+- **Icons & Release Times (v3.1):** Stock/ETF catalysts inherit normalized `external`/`emoji` icons from `Dime Investment` (ignoring expiring Notion `file` S3 icons; falling back to `📈` Earnings / `💵` Ex-Dividend), Macro events use `🏛️` (FOMC) / `📊` (CPI), and existing rows with missing or changed icons are backfilled automatically. Macro events fetch live from official Federal Reserve (`fomccalendars.htm`) & BLS (`cpi.htm`) schedules via `src/macro_fetcher.py` (falling back per-source to `src/macro_calendar.json`) and store timezone-aware ET release timestamps (`14:00` ET FOMC, `08:30` ET CPI; diff-normalized to UTC instants so Notion offset/Z formatting never thrashes).
 
 ---
 
@@ -271,6 +272,7 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
 4. **Milestone 4 — KPI THB, Auto-Logos, Live Gold & Monthly Statement Reconciler:** THB P/L on KPI Card #3, one-time `yfinance` favicon/metadata on new tickers, quiet INFO skip + `processed_emails` marking for non-US confirmation notes, live Gold (`GC=F`) pricing, and `sync_monthly.py` (Page 2 Mutual Fund sync + Pages 5–6 Offshore share reconciler + `IGNORED_TICKERS`).
 5. **v2.0 Polish & Hardening:** Page 3 USD Cash/Dividends + `monthly_snapshots` + `USD-CASH` Notion upsert & live Cash FX sync, numeric Order ID sorting, internal `realized_pl_usd`, Effective Date + same-PDF partial fills, auto post-trade/split price refresh, cached `USD/THB` fallback + KPI Card #4 `⚠️ Check cron.log`, `data/summary.json`, `ops.py` (`flock`, 14-day rolling backups, 2 MB log trim), and unified `cli.py` (`health`, `status`, `add-split`, `rename-ticker`, sync wrappers).
 6. **v3.0 Catalysts Calendar & VOO Benchmark + Alpha:** Optional `NOTION_CATALYSTS_DB_ID`, `Portfolio Return %` + `VOO Price` + `VOO Return %` + `Alpha vs VOO %` benchmark tracking in `sync_history.py` (persisting `voo_base_price` and `portfolio_base_pl_pct` in SQLite `app_state`), `src/macro_calendar.json` (2026–2027 FOMC & US CPI dates), `src/sync_catalysts.py` (polite 0.5s per-ticker `yfinance` `.calendar` extraction + macro events + idempotent `Event Key` Notion upserts), and `python -m src.cli sync-catalysts`.
+7. **v3.1 Catalysts Polish:** Auto-icons & automatic icon backfills on `Dime Catalysts` (copying normalized `external`/`emoji` icons from `Dime Investment` with `📈`/`💵`/`🏛️`/`📊` fallbacks while ignoring expiring Notion `file` S3 icons), live official Federal Reserve FOMC & BLS US CPI HTML fetching via `src/macro_fetcher.py` with independent per-source fallback to `src/macro_calendar.json`, DST-aware `America/New_York` release timestamps (`14:00 ET` FOMC, `08:30 ET` CPI) with UTC-instant Notion date diff normalization, and confirmed `BMO`/`AMC` earnings timing prefixing.
 
 ---
 
@@ -372,3 +374,14 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
   - Added `src/sync_catalysts.py` (`--dry-run`, `--days-ahead 60`, `sync_lock`-protected, polite `0.5s` delay between active US holdings) extracting Earnings (Individual Stock only) and Ex-Dividend (all active US holdings) + Macro events within `[today, today + days_ahead]`, and idempotently upserting into Notion `Dime Catalysts` keyed by `Event Key` with `diff_notion_properties` and rate throttling.
   - Wired `sync-catalysts` into `src/cli.py` (`python -m src.cli sync-catalysts [--dry-run] [--days-ahead 60]`).
 - **Verification:** Added 100% local & mocked `pytest` tests covering `NOTION_CATALYSTS_DB_ID`, VOO benchmark indexing & persistence across runs, `yfinance` calendar extraction (earnings, ex-div, ETF earnings exclusion, graceful per-ticker failure), macro calendar window filtering, idempotent `Event Key` upserts (`--dry-run`, create, diff-skip, update), and `cli.py sync-catalysts` dispatch.
+
+### 2026-11-28 — v3.1 Catalysts Polish (Auto-Icons, Live Fed/BLS Macro Calendar, ET Timestamps & BMO/AMC)
+- **Auto-Icons & Backfill (`src/notion_sync.py`, `src/sync_catalysts.py`):**
+  - Added `normalize_notion_icon()` (preserves `external` & `emoji`, ignores expiring Notion `file` S3 icons), populated `NotionHoldingPage.icon` in `parse_holding_page()`, and added `icon` support to `create_page()` & icon-only `update_page()`.
+  - `CatalystItem` attaches the holding's icon (falling back to `📈` Earnings / `💵` Ex-Dividend) and `🏛️` (FOMC) / `📊` (CPI) for Macro events; `run_sync_catalysts()` passes icons on create and backfills existing pages whenever their icon is missing or differs (even if properties are unchanged).
+- **Dynamic Macro Calendar (`src/macro_fetcher.py`, `src/sync_catalysts.py`):**
+  - Added `src/macro_fetcher.py` fetching live schedules from Federal Reserve (`fomccalendars.htm`) and BLS (`cpi.htm`) via `httpx` (10s timeout, standard browser headers) with independent per-source `WARNING` fallback to `src/macro_calendar.json` on network/HTTP errors or empty parses.
+- **ET Release Timestamps & BMO/AMC Timing (`src/macro_fetcher.py`, `src/notion_sync.py`, `src/market_data.py`, `src/sync_catalysts.py`):**
+  - Formatted Macro events with DST-aware `America/New_York` ISO timestamps (`14:00:00` ET for FOMC, `08:30:00` ET for CPI) and updated `diff_notion_properties()` to upgrade date-only rows while diff-skipping equivalent UTC instants regardless of Notion's `.000-05:00` / `.000Z` formatting.
+  - Added confirmed non-midnight ET `BMO` (`<09:30 ET`) / `AMC` (`>=16:00 ET`) detection in `fetch_ticker_calendar()` and prefixed `Details` when confirmed.
+- **Verification:** Expanded `tests/test_v3_catalysts_and_benchmark.py` (100% local & mocked, zero live HTTP calls) covering icon normalization/backfills, Fed+BLS HTML parsing & per-source fallback, EST/EDT timestamps & Notion date diffing, and BMO/AMC earnings timing.

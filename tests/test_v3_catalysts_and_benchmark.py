@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +14,22 @@ import pytest
 
 from src.config import Config, load_config
 from src.ledger import Ledger
+from src.macro_fetcher import (
+    BLS_CPI_URL,
+    FED_FOMC_URL,
+    fetch_macro_events,
+    format_macro_event_datetime,
+    parse_bls_cpi_html,
+    parse_fed_fomc_html,
+)
 from src.market_data import MarketSnapshot, Quote, TickerCalendar, fetch_ticker_calendar
-from src.notion_sync import NotionSyncClient
+from src.notion_sync import (
+    NotionSyncClient,
+    diff_notion_properties,
+    normalize_notion_icon,
+    parse_holding_page,
+    prop_date,
+)
 from src.sync_catalysts import (
     DEFAULT_MACRO_CALENDAR_PATH,
     format_catalysts_summary,
@@ -35,8 +49,9 @@ def _notion_holding_page(
     cost_usd: float = 1000.0,
     value_usd: float = 1050.0,
     value_thb: float = 35700.0,
+    icon: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    page: dict[str, Any] = {
         "id": page_id,
         "properties": {
             "Ticker": {"type": "title", "title": [{"plain_text": ticker}]},
@@ -50,6 +65,9 @@ def _notion_holding_page(
             "Value (฿)": {"type": "number", "number": value_thb},
         },
     }
+    if icon is not None:
+        page["icon"] = icon
+    return page
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +494,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
             dry_run=True,
             days_ahead=30,
             today=date(2026, 11, 28),
+            use_live_macro=False,
             notion_client=notion,
             calendar_fetcher=_fake_cal_fetcher,
             sleep_fn=sleep_delays.append,
@@ -492,7 +511,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
     assert dry_res.macro_found == 2  # FOMC Dec 9 + CPI Dec 10
     assert dry_res.created_count == 5
 
-    # 2. Live run: creates all 5 catalyst rows with exact Notion properties & relations
+    # 2. Live run: creates all 5 catalyst rows with exact Notion properties, relations & icons
     queried_tickers.clear()
     sleep_delays.clear()
     http_live = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
@@ -502,6 +521,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
             dry_run=False,
             days_ahead=30,
             today=date(2026, 11, 28),
+            use_live_macro=False,
             notion_client=notion,
             calendar_fetcher=_fake_cal_fetcher,
             sleep_fn=sleep_delays.append,
@@ -539,15 +559,20 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
 
     fomc = by_key["MACRO:FOMC:2026-12-09"]
     assert fomc["Event"]["title"][0]["text"]["content"] == "FOMC Rate Decision"
+    assert fomc["Date"]["date"]["start"] == "2026-12-09T14:00:00-05:00"
     assert fomc["Type"]["select"]["name"] == "Macro"
     assert "Ticker" not in fomc  # Macro events have no holding relation
 
-    # 3. Second live run with identical existing pages -> 100% idempotent (0 Notion writes)
+    cpi = by_key["MACRO:CPI:2026-12-10"]
+    assert cpi["Date"]["date"]["start"] == "2026-12-10T08:30:00-05:00"
+
+    # 3. Second live run with identical existing pages (including icons) -> 100% idempotent (0 writes)
     for idx, (_method, _path, body) in enumerate(writes, start=1):
         props = body["properties"]
         existing_catalyst_pages.append(
             {
                 "id": f"cat-{idx}",
+                "icon": body.get("icon"),
                 "properties": {
                     "Event": {"type": "title", "title": [{"plain_text": props["Event"]["title"][0]["text"]["content"]}]},
                     "Date": {"type": "date", "date": {"start": props["Date"]["date"]["start"]}},
@@ -571,6 +596,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
             dry_run=False,
             days_ahead=30,
             today=date(2026, 11, 28),
+            use_live_macro=False,
             notion_client=notion,
             calendar_fetcher=_fake_cal_fetcher,
             sleep_fn=lambda _: None,
@@ -598,6 +624,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
             dry_run=False,
             days_ahead=30,
             today=date(2026, 11, 28),
+            use_live_macro=False,
             notion_client=notion,
             calendar_fetcher=_fake_cal_fetcher,
             sleep_fn=lambda _: None,
@@ -609,7 +636,484 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
     assert len(writes) == 1
     assert writes[0][0] == "PATCH"
     assert "EPS Est: $0.92" in writes[0][2]["properties"]["Details"]["rich_text"][0]["text"]["content"]
+    assert "icon" not in writes[0][2]  # icon already matches, not re-sent
 
     summary = format_catalysts_summary(upd_res)
     assert "EARNINGS:NVDA:2026-12-18" in summary
     assert "MACRO:FOMC:2026-12-09" in summary
+
+
+# ---------------------------------------------------------------------------
+# 6. v3.1 Auto-Icons on Dime Catalysts & Icon Backfill on Existing Pages
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_notion_icon_and_parse_holding_page_icons() -> None:
+    ext = {"type": "external", "external": {"url": "https://example.com/favicon.png"}}
+    assert normalize_notion_icon(ext) == ext
+    assert normalize_notion_icon({"type": "external", "external": {"url": "  "}}) is None
+
+    emo = {"type": "emoji", "emoji": "🚀"}
+    assert normalize_notion_icon(emo) == emo
+    assert normalize_notion_icon({"type": "emoji", "emoji": ""}) is None
+
+    # Notion-hosted S3 file icons expire and MUST be ignored
+    s3_file = {
+        "type": "file",
+        "file": {"url": "https://prod-files-secure.s3.us-west-2.amazonaws.com/expiring.png"},
+    }
+    assert normalize_notion_icon(s3_file) is None
+    assert normalize_notion_icon(None) is None
+
+    h_ext = parse_holding_page(
+        _notion_holding_page(page_id="p1", ticker="NVDA", asset_type="Individual Stock", icon=ext)
+    )
+    assert h_ext.icon == ext
+
+    h_file = parse_holding_page(
+        _notion_holding_page(page_id="p2", ticker="AMD", asset_type="Individual Stock", icon=s3_file)
+    )
+    assert h_file.icon is None
+
+
+def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
+    tmp_path: Path,
+) -> None:
+    cfg = Config(
+        db_path=tmp_path / "portfolio.db",
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        notion_catalysts_db_id="db-catalysts",
+    )
+
+    nvda_icon = {
+        "type": "external",
+        "external": {"url": "https://www.google.com/s2/favicons?domain=nvidia.com&sz=128"},
+    }
+    jaaa_emoji_icon = {"type": "emoji", "emoji": "🏦"}
+    expiring_file_icon = {
+        "type": "file",
+        "file": {"url": "https://s3.amazonaws.com/notion-temp/abc.png"},
+    }
+
+    holdings_pages = [
+        _notion_holding_page(
+            page_id="pg-nvda",
+            ticker="NVDA",
+            asset_type="Individual Stock",
+            status="Active",
+            icon=nvda_icon,
+        ),
+        _notion_holding_page(
+            page_id="pg-amd",
+            ticker="AMD",
+            asset_type="Individual Stock",
+            status="Active",
+            icon=expiring_file_icon,  # ignored -> falls back to 📈 / 💵
+        ),
+        _notion_holding_page(
+            page_id="pg-jaaa",
+            ticker="JAAA",
+            asset_type="Bond / Cash ETF",
+            status="Active",
+            icon=jaaa_emoji_icon,
+        ),
+        _notion_holding_page(
+            page_id="pg-voo",
+            ticker="VOO",
+            asset_type="Equity ETF",
+            status="Active",
+            icon=None,  # no icon -> falls back to 💵
+        ),
+    ]
+
+    calendars = {
+        "NVDA": TickerCalendar(
+            ticker="NVDA",
+            yahoo_ticker="NVDA",
+            earnings_dates=(date(2026, 12, 18),),
+            ex_dividend_date=date(2026, 12, 4),
+        ),
+        "AMD": TickerCalendar(
+            ticker="AMD",
+            yahoo_ticker="AMD",
+            earnings_dates=(date(2026, 12, 19),),
+        ),
+        "JAAA": TickerCalendar(
+            ticker="JAAA",
+            yahoo_ticker="JAAA",
+            ex_dividend_date=date(2026, 12, 1),
+        ),
+        "VOO": TickerCalendar(
+            ticker="VOO",
+            yahoo_ticker="VOO",
+            ex_dividend_date=date(2026, 12, 2),
+        ),
+    }
+
+    existing_catalyst_pages: list[dict[str, Any]] = []
+    writes: list[tuple[str, str, dict[str, Any]]] = []
+    seq = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings_pages, "has_more": False})
+        if request.url.path == "/v1/databases/db-catalysts/query":
+            return httpx.Response(200, json={"results": existing_catalyst_pages, "has_more": False})
+        if request.method in {"POST", "PATCH"}:
+            body = json.loads(request.content.decode("utf-8"))
+            writes.append((request.method, request.url.path, body))
+            seq["n"] += 1
+            return httpx.Response(200, json={"id": f"cat-{seq['n']}"})
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    # 1. Fresh create -> attaches expected icons on all 7 rows (5 stock/ETF + 2 macro)
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http, sleep_fn=lambda _: None) as notion:
+        res = run_sync_catalysts(
+            cfg,
+            dry_run=False,
+            days_ahead=30,
+            today=date(2026, 11, 28),
+            use_live_macro=False,
+            notion_client=notion,
+            calendar_fetcher=lambda t: calendars.get(t),
+            sleep_fn=lambda _: None,
+        )
+
+    assert res.created_count == 7
+    created_icons = {
+        body["properties"]["Event Key"]["rich_text"][0]["text"]["content"]: body.get("icon")
+        for _m, _p, body in writes
+    }
+    assert created_icons["EARNINGS:NVDA:2026-12-18"] == nvda_icon
+    assert created_icons["EXDIV:NVDA:2026-12-04"] == nvda_icon
+    assert created_icons["EARNINGS:AMD:2026-12-19"] == {"type": "emoji", "emoji": "📈"}
+    assert created_icons["EXDIV:JAAA:2026-12-01"] == jaaa_emoji_icon
+    assert created_icons["EXDIV:VOO:2026-12-02"] == {"type": "emoji", "emoji": "💵"}
+    assert created_icons["MACRO:FOMC:2026-12-09"] == {"type": "emoji", "emoji": "🏛️"}
+    assert created_icons["MACRO:CPI:2026-12-10"] == {"type": "emoji", "emoji": "📊"}
+
+    # 2. Existing pages with identical properties, EXCEPT NVDA Earnings has NO icon and FOMC has stale icon
+    for idx, (_m, _p, body) in enumerate(writes, start=1):
+        props = body["properties"]
+        key = props["Event Key"]["rich_text"][0]["text"]["content"]
+        stored_icon = body.get("icon")
+        if key == "EARNINGS:NVDA:2026-12-18":
+            stored_icon = None  # missing icon -> must backfill!
+        elif key == "MACRO:FOMC:2026-12-09":
+            stored_icon = {"type": "emoji", "emoji": "❓"}  # different icon -> must update!
+        existing_catalyst_pages.append(
+            {
+                "id": f"cat-{idx}",
+                "icon": stored_icon,
+                "properties": {
+                    "Event": {"type": "title", "title": [{"plain_text": props["Event"]["title"][0]["text"]["content"]}]},
+                    "Date": {"type": "date", "date": {"start": props["Date"]["date"]["start"]}},
+                    "Type": {"type": "select", "select": {"name": props["Type"]["select"]["name"]}},
+                    "Details": {"type": "rich_text", "rich_text": [{"plain_text": props["Details"]["rich_text"][0]["text"]["content"]}]},
+                    "Event Key": {"type": "rich_text", "rich_text": [{"plain_text": key}]},
+                    **(
+                        {"Ticker": {"type": "relation", "relation": props["Ticker"]["relation"]}}
+                        if "Ticker" in props
+                        else {}
+                    ),
+                },
+            }
+        )
+
+    # Dry-run first -> WOULD_UPDATE 2, 0 writes
+    writes.clear()
+    http_dry = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http_dry, sleep_fn=lambda _: None) as notion:
+        dry_bf = run_sync_catalysts(
+            cfg,
+            dry_run=True,
+            days_ahead=30,
+            today=date(2026, 11, 28),
+            use_live_macro=False,
+            notion_client=notion,
+            calendar_fetcher=lambda t: calendars.get(t),
+            sleep_fn=lambda _: None,
+        )
+    assert dry_bf.updated_count == 2
+    assert dry_bf.unchanged_count == 5
+    assert writes == []
+
+    # Live backfill -> PATCHes ONLY those 2 pages with icon-only payload (no empty properties dict)
+    http_bf = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http_bf, sleep_fn=lambda _: None) as notion:
+        bf_res = run_sync_catalysts(
+            cfg,
+            dry_run=False,
+            days_ahead=30,
+            today=date(2026, 11, 28),
+            use_live_macro=False,
+            notion_client=notion,
+            calendar_fetcher=lambda t: calendars.get(t),
+            sleep_fn=lambda _: None,
+        )
+    assert bf_res.updated_count == 2
+    assert bf_res.unchanged_count == 5
+    assert len(writes) == 2
+    patched_icons = [body["icon"] for method, _path, body in writes if method == "PATCH"]
+    assert all("properties" not in body for _m, _p, body in writes)
+    assert nvda_icon in patched_icons
+    assert {"type": "emoji", "emoji": "🏛️"} in patched_icons
+
+
+# ---------------------------------------------------------------------------
+# 7. v3.1 Dynamic Macro Calendar (Fed FOMC + BLS CPI HTML + Per-Source Fallback)
+# ---------------------------------------------------------------------------
+
+SAMPLE_FED_FOMC_HTML = """
+<div class="panel panel-default">
+  <div class="panel-heading"><h4><a id="2026">2026 FOMC Meetings</a><br></h4></div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>April/May</strong></div>
+    <div class="fomc-meeting__date">28-29</div>
+  </div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>June</strong></div>
+    <div class="fomc-meeting__date">16-17*</div>
+  </div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>December</strong></div>
+    <div class="fomc-meeting__date">8-9*</div>
+  </div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>December</strong></div>
+    <div class="fomc-meeting__date">15 (unscheduled)</div>
+  </div>
+</div>
+<div class="panel panel-default">
+  <div class="panel-heading"><h4><a id="2027">2027 FOMC Meetings</a></h4></div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>Apr/May</strong></div>
+    <div class="fomc-meeting__date">30-1</div>
+  </div>
+  <div class="row fomc-meeting">
+    <div class="fomc-meeting__month"><strong>Dec/Jan</strong></div>
+    <div class="fomc-meeting__date">31-1*</div>
+  </div>
+</div>
+"""
+
+SAMPLE_BLS_CPI_HTML = """
+<table class="release-list">
+  <thead><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">May 2026</th><td>June 10, 2026</td><td>08:30 AM</td></tr>
+    <tr><td>August 2026</td><td>Sept. 11, 2026</td><td>08:30 AM</td></tr>
+    <tr><td>November 2026</td><td>Dec. 10, 2026</td><td>08:30 AM</td></tr>
+  </tbody>
+</table>
+"""
+
+
+def test_parse_fed_fomc_and_bls_cpi_html() -> None:
+    fomc = parse_fed_fomc_html(SAMPLE_FED_FOMC_HTML)
+    by_key = {e.event_key: e for e in fomc}
+    assert set(by_key.keys()) == {
+        "MACRO:FOMC:2026-04-29",
+        "MACRO:FOMC:2026-06-17",
+        "MACRO:FOMC:2026-12-09",
+        "MACRO:FOMC:2027-05-01",
+        "MACRO:FOMC:2028-01-01",
+    }
+    assert "SEP/Dot Plot" in by_key["MACRO:FOMC:2026-12-09"].details
+    assert "SEP/Dot Plot" not in by_key["MACRO:FOMC:2026-04-29"].details
+
+    cpi = parse_bls_cpi_html(SAMPLE_BLS_CPI_HTML)
+    cpi_by_key = {e.event_key: e for e in cpi}
+    assert set(cpi_by_key.keys()) == {
+        "MACRO:CPI:2026-06-10",
+        "MACRO:CPI:2026-09-11",
+        "MACRO:CPI:2026-12-10",
+    }
+    assert cpi_by_key["MACRO:CPI:2026-12-10"].event == "US CPI Release (Nov 2026)"
+    assert "November 2026" in cpi_by_key["MACRO:CPI:2026-12-10"].details
+
+
+def test_fetch_macro_events_live_and_independent_per_source_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 1. Both live sources succeed -> uses live Fed + live BLS dates
+    def _both_ok(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if str(request.url) == BLS_CPI_URL:
+            return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(_both_ok)) as http_ok:
+        events = fetch_macro_events(use_live=True, client=http_ok)
+
+    keys = {e.event_key for e in events}
+    assert "MACRO:FOMC:2028-01-01" in keys  # only in live HTML, not static JSON
+    assert "MACRO:CPI:2026-09-11" in keys  # from live BLS HTML
+    assert "MACRO:CPI:2027-01-13" not in keys  # static CPI not mixed in when live BLS succeeded
+
+    # 2. BLS fails (403) while Fed succeeds -> keeps live Fed, falls back ONLY for CPI + logs WARNING
+    def _bls_403(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if str(request.url) == BLS_CPI_URL:
+            return httpx.Response(403, text="Forbidden")
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    caplog.clear()
+    with (
+        httpx.Client(transport=httpx.MockTransport(_bls_403)) as http_partial,
+        caplog.at_level(logging.WARNING, logger="src.macro_fetcher"),
+    ):
+        partial_events = fetch_macro_events(use_live=True, client=http_partial)
+
+    partial_keys = {e.event_key for e in partial_events}
+    assert "MACRO:FOMC:2028-01-01" in partial_keys  # live Fed preserved
+    assert "MACRO:CPI:2026-12-10" in partial_keys  # static fallback CPI
+    assert "MACRO:CPI:2027-01-13" in partial_keys  # static fallback CPI
+    assert any("BLS CPI" in rec.message for rec in caplog.records)
+
+    # 3. Fed returns empty HTML while BLS succeeds -> keeps live BLS, falls back ONLY for FOMC
+    def _fed_empty(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == FED_FOMC_URL:
+            return httpx.Response(200, text="<html><body>No meetings</body></html>")
+        if str(request.url) == BLS_CPI_URL:
+            return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    caplog.clear()
+    with (
+        httpx.Client(transport=httpx.MockTransport(_fed_empty)) as http_fed_empty,
+        caplog.at_level(logging.WARNING, logger="src.macro_fetcher"),
+    ):
+        fed_fb_events = fetch_macro_events(use_live=True, client=http_fed_empty)
+
+    fed_fb_keys = {e.event_key for e in fed_fb_events}
+    assert "MACRO:FOMC:2027-03-17" in fed_fb_keys  # static fallback FOMC
+    assert "MACRO:CPI:2026-09-11" in fed_fb_keys  # live BLS preserved
+    assert any("Parsed 0 FOMC dates" in rec.message for rec in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 8. v3.1 Timezone-Aware ET Macro Timestamps, Date Diffing & BMO/AMC Earnings
+# ---------------------------------------------------------------------------
+
+
+def test_macro_et_timestamps_dst_and_notion_date_diff_normalization() -> None:
+    # EST (-05:00) in December
+    assert format_macro_event_datetime(date(2026, 12, 9), "MACRO:FOMC:2026-12-09") == "2026-12-09T14:00:00-05:00"
+    assert format_macro_event_datetime(date(2026, 12, 10), "MACRO:CPI:2026-12-10") == "2026-12-10T08:30:00-05:00"
+
+    # EDT (-04:00) in June / July
+    assert format_macro_event_datetime(date(2026, 6, 17), "MACRO:FOMC:2026-06-17") == "2026-06-17T14:00:00-04:00"
+    assert format_macro_event_datetime(date(2026, 7, 14), "MACRO:CPI:2026-07-14") == "2026-07-14T08:30:00-04:00"
+
+    # Upgrading an existing date-only Notion row ("2026-12-09") -> triggers PATCH!
+    upgrade_diff = diff_notion_properties(
+        {"Date": {"type": "date", "date": {"start": "2026-12-09"}}},
+        {"Date": prop_date("2026-12-09T14:00:00-05:00")},
+    )
+    assert "Date" in upgrade_diff
+
+    # Subsequent runs comparing against Notion's millisecond offset or UTC Z format -> diff-skips cleanly!
+    same_offset_diff = diff_notion_properties(
+        {"Date": {"type": "date", "date": {"start": "2026-12-09T14:00:00.000-05:00"}}},
+        {"Date": prop_date("2026-12-09T14:00:00-05:00")},
+    )
+    assert same_offset_diff == {}
+
+    same_utc_diff = diff_notion_properties(
+        {"Date": {"type": "date", "date": {"start": "2026-12-09T19:00:00.000Z"}}},
+        {"Date": prop_date("2026-12-09T14:00:00-05:00")},
+    )
+    assert same_utc_diff == {}
+
+
+def test_earnings_bmo_amc_timing_detection_and_details_formatting(tmp_path: Path) -> None:
+    # 1. Confirmed BMO timestamp in .calendar (07:30 ET)
+    class _BmoTicker:
+        def __init__(self, _sym: str) -> None:
+            self.calendar = {
+                "Earnings Date": [datetime(2026, 12, 18, 7, 30, tzinfo=timezone.utc).astimezone()],
+                "Earnings Average": 1.25,
+            }
+            # Explicit 07:30 EST -> 12:30 UTC
+            self.calendar["Earnings Date"] = ["2026-12-18T07:30:00-05:00"]
+
+    bmo_cal = fetch_ticker_calendar("JPM", ticker_factory=_BmoTicker)
+    assert bmo_cal is not None
+    assert bmo_cal.earnings_timing == "BMO"
+
+    # 2. Confirmed AMC timestamp via .earnings_dates index when .calendar has plain date
+    class _AmcViaIndexTicker:
+        def __init__(self, _sym: str) -> None:
+            self.calendar = {
+                "Earnings Date": [date(2026, 12, 18)],
+                "Earnings Average": 0.85,
+            }
+            self.earnings_dates = pd.DataFrame(
+                {"EPS Estimate": [0.85]},
+                index=pd.DatetimeIndex([pd.Timestamp("2026-12-18 16:30:00", tz="America/New_York")]),
+            )
+
+    amc_cal = fetch_ticker_calendar("NVDA", ticker_factory=_AmcViaIndexTicker)
+    assert amc_cal is not None
+    assert amc_cal.earnings_timing == "AMC"
+
+    # 3. Midnight ET (00:00) or plain date -> unconfirmed (None)
+    class _MidnightTicker:
+        def __init__(self, _sym: str) -> None:
+            self.calendar = {"Earnings Date": ["2026-12-18T00:00:00-05:00"]}
+            self.earnings_dates = None
+
+    mid_cal = fetch_ticker_calendar("MSFT", ticker_factory=_MidnightTicker)
+    assert mid_cal is not None
+    assert mid_cal.earnings_timing is None
+
+    # 4. Verify Details formatting in run_sync_catalysts prefixes BMO/AMC only when confirmed
+    cfg = Config(
+        db_path=tmp_path / "portfolio.db",
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        notion_catalysts_db_id="db-catalysts",
+    )
+    holdings = [
+        _notion_holding_page(page_id="pg-jpm", ticker="JPM", asset_type="Individual Stock"),
+        _notion_holding_page(page_id="pg-nvda", ticker="NVDA", asset_type="Individual Stock"),
+        _notion_holding_page(page_id="pg-msft", ticker="MSFT", asset_type="Individual Stock"),
+    ]
+    cals = {"JPM": bmo_cal, "NVDA": amc_cal, "MSFT": mid_cal}
+    writes: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": holdings, "has_more": False})
+        if request.url.path == "/v1/databases/db-catalysts/query":
+            return httpx.Response(200, json={"results": [], "has_more": False})
+        body = json.loads(request.content.decode("utf-8"))
+        writes.append(body)
+        return httpx.Response(200, json={"id": f"cat-{len(writes)}"})
+
+    http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
+    with NotionSyncClient("ntn_test", client=http, sleep_fn=lambda _: None) as notion:
+        run_sync_catalysts(
+            cfg,
+            dry_run=False,
+            days_ahead=30,
+            today=date(2026, 11, 28),
+            use_live_macro=False,
+            notion_client=notion,
+            calendar_fetcher=lambda t: cals.get(t),
+            sleep_fn=lambda _: None,
+        )
+
+    details_by_key = {
+        b["properties"]["Event Key"]["rich_text"][0]["text"]["content"]: b["properties"]["Details"]["rich_text"][0]["text"]["content"]
+        for b in writes
+    }
+    assert details_by_key["EARNINGS:JPM:2026-12-18"].startswith("BMO · EPS Est: $1.25")
+    assert details_by_key["EARNINGS:NVDA:2026-12-18"].startswith("AMC · EPS Est: $0.85")
+    assert not details_by_key["EARNINGS:MSFT:2026-12-18"].startswith(("BMO", "AMC"))
+

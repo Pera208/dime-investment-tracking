@@ -1,15 +1,16 @@
 """Sync upcoming Earnings, Ex-Dividend, and Macro catalysts into Notion Dime Catalysts.
 
-Queries ``yf.Ticker(yahoo_sym).calendar`` with a polite 0.5s delay between Active US holdings
-(``Individual Stock``, ``Equity ETF``, ``Bond / Cash ETF``), combines them with upcoming FOMC &
-US CPI dates from ``src/macro_calendar.json`` within ``[today, today + days_ahead]``, and
-idempotently upserts rows into Notion ``Dime Catalysts`` keyed by ``Event Key``.
+Queries ``yf.Ticker(yahoo_sym).calendar`` (plus optional confirmed BMO/AMC timestamps) with a
+polite 0.5s delay between Active US holdings (``Individual Stock``, ``Equity ETF``,
+``Bond / Cash ETF``), combines them with live-fetched Fed FOMC & BLS US CPI dates (falling back
+per-source to ``src/macro_calendar.json``) formatted with timezone-aware ET timestamps, and
+idempotently upserts rows (including auto-icons & icon backfills) into Notion ``Dime Catalysts``
+keyed by ``Event Key``.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import time
 from collections.abc import Callable, Sequence
@@ -17,15 +18,25 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
+
+import httpx
 
 from src.config import Config, load_config
+from src.macro_fetcher import (
+    DEFAULT_MACRO_CALENDAR_PATH,
+    fetch_macro_events,
+    format_macro_event_datetime,
+)
 from src.market_data import TickerCalendar, fetch_ticker_calendar
 from src.notion_sync import (
     US_SYNCABLE_ASSET_TYPES,
     NotionHoldingPage,
     NotionSyncClient,
     build_catalyst_properties,
+    build_emoji_icon,
     diff_notion_properties,
+    normalize_notion_icon,
 )
 from src.ops import default_lock_path, sync_lock, trim_log_file
 from src.sync_prices import ICT_TZ
@@ -34,7 +45,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DAYS_AHEAD = 60
 POLITE_YFINANCE_DELAY_SECONDS = 0.5
-DEFAULT_MACRO_CALENDAR_PATH = Path(__file__).resolve().parent / "macro_calendar.json"
+
+EARNINGS_FALLBACK_ICON = build_emoji_icon("📈")
+EXDIV_FALLBACK_ICON = build_emoji_icon("💵")
+FOMC_MACRO_ICON = build_emoji_icon("🏛️")
+CPI_MACRO_ICON = build_emoji_icon("📊")
 
 
 @dataclass(frozen=True)
@@ -42,12 +57,13 @@ class CatalystItem:
     """A single normalized upcoming catalyst event ready for Notion upsert."""
 
     event: str
-    event_date: str  # ISO YYYY-MM-DD
+    event_date: str  # ISO YYYY-MM-DD (Earnings/Ex-Div) or YYYY-MM-DDTHH:MM:SS-05:00/-04:00 (Macro)
     event_type: str  # "Earnings" | "Ex-Dividend" | "Macro"
     details: str
     event_key: str
     ticker: str | None = None
     holding_page_id: str | None = None
+    icon: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,24 @@ def is_eligible_for_catalyst_sync(page: NotionHoldingPage) -> bool:
     )
 
 
+def _resolve_holding_catalyst_icon(
+    holding: NotionHoldingPage,
+    *,
+    fallback_icon: dict[str, Any],
+) -> dict[str, Any]:
+    normalized = normalize_notion_icon(holding.icon)
+    return normalized if normalized is not None else dict(fallback_icon)
+
+
+def _resolve_macro_icon(event_key: str) -> dict[str, Any] | None:
+    upper_key = event_key.strip().upper()
+    if upper_key.startswith("MACRO:FOMC:"):
+        return dict(FOMC_MACRO_ICON)
+    if upper_key.startswith("MACRO:CPI:"):
+        return dict(CPI_MACRO_ICON)
+    return None
+
+
 def _format_revenue(revenue: float) -> str:
     abs_val = abs(revenue)
     if abs_val >= 1e12:
@@ -107,7 +141,10 @@ def _build_earnings_details(cal: TickerCalendar) -> str:
         parts.append(f"EPS Est: ${cal.eps_estimate:.2f}")
     if cal.revenue_estimate is not None:
         parts.append(f"Rev Est: {_format_revenue(cal.revenue_estimate)}")
-    return " · ".join(parts) if parts else "Upcoming quarterly earnings release"
+    base = " · ".join(parts) if parts else "Upcoming quarterly earnings release"
+    if cal.earnings_timing in {"BMO", "AMC"}:
+        return f"{cal.earnings_timing} · {base}"
+    return base
 
 
 def _build_exdiv_details(cal: TickerCalendar) -> str:
@@ -142,6 +179,9 @@ def extract_holding_catalysts(
                     event_key=f"EARNINGS:{holding.ticker}:{iso_dt}",
                     ticker=holding.ticker,
                     holding_page_id=holding.page_id,
+                    icon=_resolve_holding_catalyst_icon(
+                        holding, fallback_icon=EARNINGS_FALLBACK_ICON
+                    ),
                 )
             )
 
@@ -156,6 +196,9 @@ def extract_holding_catalysts(
                 event_key=f"EXDIV:{holding.ticker}:{iso_dt}",
                 ticker=holding.ticker,
                 holding_page_id=holding.page_id,
+                icon=_resolve_holding_catalyst_icon(
+                    holding, fallback_icon=EXDIV_FALLBACK_ICON
+                ),
             )
         )
 
@@ -167,42 +210,33 @@ def load_macro_catalysts(
     start_date: date,
     end_date: date,
     macro_calendar_path: str | Path | None = None,
+    use_live: bool = False,
+    http_client: httpx.Client | None = None,
 ) -> list[CatalystItem]:
-    """Load upcoming Macro events (FOMC, US CPI) from JSON within ``[start_date, end_date]``."""
-    path = Path(macro_calendar_path) if macro_calendar_path is not None else DEFAULT_MACRO_CALENDAR_PATH
-    if not path.exists():
-        logger.warning("Macro calendar file not found at %s; skipping macro events.", path)
-        return []
+    """Load upcoming Macro events (FOMC, US CPI) within ``[start_date, end_date]`` with ET timestamps.
 
-    raw_data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw_data, list):
-        raise ValueError(f"Expected a JSON list in {path}")
-
+    When ``use_live`` is ``True``, fetches official Federal Reserve & BLS schedules first and
+    falls back per-source to ``src/macro_calendar.json``. Defaults to static JSON when called
+    directly so offline callers and unit tests stay deterministic.
+    """
+    raw_events = fetch_macro_events(
+        macro_calendar_path=macro_calendar_path,
+        use_live=use_live,
+        client=http_client,
+    )
     items: list[CatalystItem] = []
-    for entry in raw_data:
-        if not isinstance(entry, dict):
-            continue
-        raw_date = str(entry.get("date") or "").strip()
-        event_title = str(entry.get("event") or "").strip()
-        details = str(entry.get("details") or "").strip()
-        event_key = str(entry.get("event_key") or "").strip()
-        if not raw_date or not event_title or not event_key:
-            continue
-        try:
-            parsed_date = date.fromisoformat(raw_date)
-        except ValueError:
-            logger.warning("Skipping macro entry with invalid date %r: %s", raw_date, event_key)
-            continue
-        if start_date <= parsed_date <= end_date:
+    for ev in raw_events:
+        if start_date <= ev.event_date <= end_date:
             items.append(
                 CatalystItem(
-                    event=event_title,
-                    event_date=parsed_date.isoformat(),
+                    event=ev.event,
+                    event_date=format_macro_event_datetime(ev.event_date, ev.event_key),
                     event_type="Macro",
-                    details=details,
-                    event_key=event_key,
+                    details=ev.details,
+                    event_key=ev.event_key,
                     ticker=None,
                     holding_page_id=None,
+                    icon=_resolve_macro_icon(ev.event_key),
                 )
             )
     return items
@@ -223,6 +257,8 @@ def run_sync_catalysts(
     days_ahead: int = DEFAULT_DAYS_AHEAD,
     today: str | date | None = None,
     macro_calendar_path: str | Path | None = None,
+    use_live_macro: bool = True,
+    macro_http_client: httpx.Client | None = None,
     notion_client: NotionSyncClient | None = None,
     calendar_fetcher: Callable[[str], TickerCalendar | None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -303,6 +339,8 @@ def run_sync_catalysts(
                 start_date=start_date,
                 end_date=end_date,
                 macro_calendar_path=macro_calendar_path,
+                use_live=use_live_macro,
+                http_client=macro_http_client,
             )
             for item in macro_items:
                 if item.event_key not in collected_by_key:
@@ -311,7 +349,7 @@ def run_sync_catalysts(
 
             ordered_items = sorted(
                 collected_by_key.values(),
-                key=lambda i: (i.event_date, i.event_key),
+                key=lambda i: (i.event_date[:10], i.event_key),
             )
 
             existing_by_key = notion.fetch_catalyst_pages(config.notion_catalysts_db_id)
@@ -325,6 +363,7 @@ def run_sync_catalysts(
                     event_key=item.event_key,
                     holding_page_id=item.holding_page_id,
                 )
+                desired_icon = normalize_notion_icon(item.icon)
                 existing_page = existing_by_key.get(item.event_key)
 
                 if existing_page is None:
@@ -332,7 +371,11 @@ def run_sync_catalysts(
                         result.created_count += 1
                         result.actions.append(CatalystSyncAction(item=item, action="WOULD_CREATE"))
                     else:
-                        notion.create_page(config.notion_catalysts_db_id, desired_props)
+                        notion.create_page(
+                            config.notion_catalysts_db_id,
+                            desired_props,
+                            icon=desired_icon,
+                        )
                         result.created_count += 1
                         result.actions.append(CatalystSyncAction(item=item, action="CREATED"))
                 else:
@@ -340,14 +383,21 @@ def run_sync_catalysts(
                         existing_page.get("properties") or {},
                         desired_props,
                     )
-                    if not patch_props:
+                    existing_icon = normalize_notion_icon(existing_page.get("icon"))
+                    icon_changed = desired_icon is not None and existing_icon != desired_icon
+
+                    if not patch_props and not icon_changed:
                         result.unchanged_count += 1
                         result.actions.append(CatalystSyncAction(item=item, action="UNCHANGED"))
                     elif dry_run:
                         result.updated_count += 1
                         result.actions.append(CatalystSyncAction(item=item, action="WOULD_UPDATE"))
                     else:
-                        notion.update_page(str(existing_page["id"]), patch_props)
+                        notion.update_page(
+                            str(existing_page["id"]),
+                            patch_props,
+                            icon=(desired_icon if icon_changed else None),
+                        )
                         result.updated_count += 1
                         result.actions.append(CatalystSyncAction(item=item, action="UPDATED"))
 

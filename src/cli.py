@@ -10,7 +10,7 @@ Commands:
 - ``rename-ticker OLD NEW``: Atomic SQLite ticker migration + Notion ``Ticker`` rename
   (with ``--dry-run`` and ``--local-only``).
 - Sync wrappers: ``sync-trades``, ``sync-prices``, ``sync-splits``, ``sync-history``,
-  ``sync-monthly``, and ``backfill``.
+  ``sync-monthly``, ``sync-catalysts``, and ``backfill``.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pathlib import Path
 
 from src import (
     backfill,
+    sync_catalysts,
     sync_history,
     sync_monthly,
     sync_prices,
@@ -56,6 +57,7 @@ WRAPPER_COMMANDS: dict[str, tuple[str, Callable[[Sequence[str] | None], int]]] =
     "sync-splits": ("Detect yfinance stock splits for active US holdings and patch Notion.", sync_splits.main),
     "sync-history": ("Upsert daily EOD snapshot into Notion Portfolio History.", sync_history.main),
     "sync-monthly": ("Parse Monthly Statement PDFs for Mutual Funds, USD Cash, and share checks.", sync_monthly.main),
+    "sync-catalysts": ("Sync upcoming Earnings, Ex-Dividend, and Macro catalysts to Notion.", sync_catalysts.main),
     "backfill": ("Historical backfill of all Dime! Confirmation Notes from Gmail.", backfill.main),
 }
 

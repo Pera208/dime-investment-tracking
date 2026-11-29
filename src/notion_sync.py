@@ -55,6 +55,10 @@ DEFAULT_ROUNDING_DECIMALS: dict[str, int] = {
     "Withholding Tax USD": 2,
     "P/L %": 6,
     "Daily %": 6,
+    "Portfolio Return %": 6,
+    "VOO Price": 2,
+    "VOO Return %": 6,
+    "Alpha vs VOO %": 6,
 }
 
 
@@ -401,9 +405,13 @@ def build_history_snapshot_properties(
     pl_usd: float,
     pl_pct: float,
     usd_thb: float,
+    portfolio_return_pct: float | None = None,
+    voo_price: float | None = None,
+    voo_return_pct: float | None = None,
+    alpha_vs_voo_pct: float | None = None,
 ) -> dict[str, Any]:
     """Build Dime Portfolio History properties matching AGENTS.md Section 6."""
-    return {
+    props: dict[str, Any] = {
         "Snapshot": prop_title(snapshot_date),
         "Date": prop_date(snapshot_date),
         "Value USD": prop_number(value_usd, decimals=2),
@@ -413,6 +421,37 @@ def build_history_snapshot_properties(
         "P/L %": prop_number(pl_pct, decimals=6),
         "USD/THB": prop_number(usd_thb, decimals=4),
     }
+    if portfolio_return_pct is not None:
+        props["Portfolio Return %"] = prop_number(portfolio_return_pct, decimals=6)
+    if voo_price is not None:
+        props["VOO Price"] = prop_number(voo_price, decimals=2)
+    if voo_return_pct is not None:
+        props["VOO Return %"] = prop_number(voo_return_pct, decimals=6)
+    if alpha_vs_voo_pct is not None:
+        props["Alpha vs VOO %"] = prop_number(alpha_vs_voo_pct, decimals=6)
+    return props
+
+
+def build_catalyst_properties(
+    *,
+    event: str,
+    event_date: str,
+    event_type: str,
+    details: str,
+    event_key: str,
+    holding_page_id: str | None = None,
+) -> dict[str, Any]:
+    """Build Dime Catalysts properties matching AGENTS.md Section 6."""
+    props: dict[str, Any] = {
+        "Event": prop_title(event),
+        "Date": prop_date(event_date),
+        "Type": prop_select(event_type),
+        "Details": prop_rich_text(details),
+        "Event Key": prop_rich_text(event_key),
+    }
+    if holding_page_id:
+        props["Ticker"] = prop_relation([holding_page_id])
+    return props
 
 
 def build_kpi_card_properties(
@@ -690,3 +729,46 @@ class NotionSyncClient:
             },
         )
         return pages[0] if pages else None
+
+    def find_earliest_history_baseline(
+        self,
+        history_db_id: str,
+    ) -> tuple[float | None, float | None]:
+        """Return ``(voo_price, pl_pct)`` from the earliest Portfolio History snapshot with a VOO Price."""
+        pages = self.query_database(
+            history_db_id,
+            sorts=[{"property": "Date", "direction": "ascending"}],
+        )
+        for page in pages:
+            props = page.get("properties") or {}
+            raw_price = extract_property_value(props.get("VOO Price"))
+            if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool) and raw_price > 0:
+                raw_pl_pct = extract_property_value(props.get("P/L %"))
+                pl_pct_val: float | None = None
+                if (
+                    isinstance(raw_pl_pct, (int, float))
+                    and not isinstance(raw_pl_pct, bool)
+                    and raw_pl_pct > -1.0
+                ):
+                    pl_pct_val = float(raw_pl_pct)
+                return float(raw_price), pl_pct_val
+        return None, None
+
+    def find_earliest_history_voo_price(
+        self,
+        history_db_id: str,
+    ) -> float | None:
+        """Return ``VOO Price`` from the earliest Portfolio History snapshot that has one."""
+        voo_price, _ = self.find_earliest_history_baseline(history_db_id)
+        return voo_price
+
+    def fetch_catalyst_pages(self, catalysts_db_id: str) -> dict[str, dict[str, Any]]:
+        """Return existing Dime Catalysts pages mapped by ``Event Key`` -> raw Notion page."""
+        pages = self.query_database(catalysts_db_id)
+        by_key: dict[str, dict[str, Any]] = {}
+        for page in pages:
+            props = page.get("properties") or {}
+            event_key = str(extract_property_value(props.get("Event Key")) or "").strip()
+            if event_key:
+                by_key[event_key] = page
+        return by_key

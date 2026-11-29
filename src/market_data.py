@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -62,6 +63,19 @@ class StockSplitEvent:
     yahoo_ticker: str  # Normalized Yahoo symbol (e.g., SNDK, BRK-B)
     split_date: str  # ISO YYYY-MM-DD
     ratio: float
+
+
+@dataclass(frozen=True)
+class TickerCalendar:
+    """Upcoming earnings and ex-dividend dates extracted from ``yf.Ticker(yahoo_sym).calendar``."""
+
+    ticker: str
+    yahoo_ticker: str
+    earnings_dates: tuple[date, ...] = ()
+    ex_dividend_date: date | None = None
+    dividend_date: date | None = None
+    eps_estimate: float | None = None
+    revenue_estimate: float | None = None
 
 
 def to_yahoo_ticker(ticker: str) -> str:
@@ -198,6 +212,149 @@ def fetch_stock_splits(
 
     events.sort(key=lambda e: e.split_date)
     return events
+
+
+def _coerce_calendar_date(raw: Any) -> date | None:
+    """Normalize a yfinance calendar date value (date, datetime, Timestamp, str, or epoch) to ``date``."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if hasattr(raw, "to_pydatetime"):
+        try:
+            dt = raw.to_pydatetime()
+            if isinstance(dt, datetime):
+                return dt.date()
+        except Exception:
+            return None
+    if isinstance(raw, (int, float)):
+        if raw != raw or raw <= 0:  # exclude NaN and non-positive epochs
+            return None
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(raw).strip()
+    if not text or text.lower() in {"nat", "nan", "none"}:
+        return None
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_calendar_dates(raw: Any) -> tuple[date, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes, date, datetime, int, float)):
+        parsed = _coerce_calendar_date(raw)
+        return (parsed,) if parsed is not None else ()
+    if hasattr(raw, "to_pydatetime"):
+        parsed = _coerce_calendar_date(raw)
+        return (parsed,) if parsed is not None else ()
+    if isinstance(raw, Iterable):
+        found: list[date] = []
+        for item in raw:
+            parsed = _coerce_calendar_date(item)
+            if parsed is not None and parsed not in found:
+                found.append(parsed)
+        found.sort()
+        return tuple(found)
+    return ()
+
+
+def _coerce_optional_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+        for item in raw:
+            val = _coerce_optional_float(item)
+            if val is not None:
+                return val
+        return None
+    try:
+        val = float(raw)
+        return val if val == val else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_calendar_mapping(cal_obj: Any) -> dict[str, Any]:
+    """Normalize yfinance ``.calendar`` (dict or DataFrame) to a plain dict."""
+    if cal_obj is None:
+        return {}
+    if isinstance(cal_obj, Mapping):
+        return dict(cal_obj)
+    # Older yfinance versions return a pandas DataFrame indexed by metric name
+    if hasattr(cal_obj, "empty") and getattr(cal_obj, "empty"):
+        return {}
+    if hasattr(cal_obj, "iterrows"):
+        out: dict[str, Any] = {}
+        try:
+            for key, row in cal_obj.iterrows():
+                vals = list(row.dropna().tolist()) if hasattr(row, "dropna") else list(row)
+                if vals:
+                    out[str(key)] = vals if len(vals) > 1 else vals[0]
+            return out
+        except Exception:
+            return {}
+    return {}
+
+
+def fetch_ticker_calendar(
+    ticker: str,
+    *,
+    ticker_factory: Callable[[str], Any] | None = None,
+) -> TickerCalendar | None:
+    """Fetch upcoming Earnings & Ex-Dividend calendar entries via ``yf.Ticker(yahoo_sym).calendar``.
+
+    Gracefully returns ``None`` on missing/empty calendars or any per-ticker exception so a
+    single failing symbol never aborts a catalyst sync run.
+    """
+    clean = ticker.strip().upper()
+    yahoo_sym = to_yahoo_ticker(clean)
+    factory = ticker_factory or yf.Ticker
+
+    try:
+        raw_calendar = factory(yahoo_sym).calendar
+    except Exception as exc:
+        logger.warning(
+            "Failed to fetch yfinance calendar for %s (%s): %s",
+            clean,
+            yahoo_sym,
+            exc,
+        )
+        return None
+
+    cal = _normalize_calendar_mapping(raw_calendar)
+    if not cal:
+        return None
+
+    earnings_dates = _coerce_calendar_dates(cal.get("Earnings Date"))
+    ex_div_dates = _coerce_calendar_dates(cal.get("Ex-Dividend Date"))
+    div_dates = _coerce_calendar_dates(cal.get("Dividend Date"))
+
+    ex_dividend_date = ex_div_dates[0] if ex_div_dates else None
+    dividend_date = div_dates[0] if div_dates else None
+    eps_estimate = _coerce_optional_float(cal.get("Earnings Average"))
+    revenue_estimate = _coerce_optional_float(cal.get("Revenue Average"))
+
+    if not earnings_dates and ex_dividend_date is None:
+        return None
+
+    return TickerCalendar(
+        ticker=clean,
+        yahoo_ticker=yahoo_sym,
+        earnings_dates=earnings_dates,
+        ex_dividend_date=ex_dividend_date,
+        dividend_date=dividend_date,
+        eps_estimate=eps_estimate,
+        revenue_estimate=revenue_estimate,
+    )
 
 
 def _extract_valid_closes(df: Any, yahoo_symbol: str, *, single_symbol: bool) -> list[float]:

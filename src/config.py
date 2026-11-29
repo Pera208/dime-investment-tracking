@@ -36,6 +36,7 @@ class Config:
     notion_trades_db_id: str = ""
     notion_history_db_id: str = ""
     notion_kpi_db_id: str = ""
+    notion_catalysts_db_id: str = ""
     gmail_address: str = ""
     gmail_app_password: str = ""
     dime_pdf_password: str = ""
@@ -82,6 +83,7 @@ def load_config(
         notion_trades_db_id=os.getenv("NOTION_TRADES_DB_ID", "").strip(),
         notion_history_db_id=os.getenv("NOTION_HISTORY_DB_ID", "").strip(),
         notion_kpi_db_id=os.getenv("NOTION_KPI_DB_ID", "").strip(),
+        notion_catalysts_db_id=os.getenv("NOTION_CATALYSTS_DB_ID", "").strip(),
         gmail_address=os.getenv("GMAIL_ADDRESS", "").strip(),
         gmail_app_password=os.getenv("GMAIL_APP_PASSWORD", "").strip(),
         dime_pdf_password=os.getenv("DIME_PDF_PASSWORD", "").strip(),

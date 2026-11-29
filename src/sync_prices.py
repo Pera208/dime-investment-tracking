@@ -149,10 +149,17 @@ def fetch_snapshot_for_pages(
     fetch_fn: Callable[..., MarketSnapshot],
     pages: Sequence[NotionHoldingPage],
     *,
+    extra_tickers: Iterable[str] = (),
     fallback_usd_thb: float | None = None,
 ) -> MarketSnapshot:
     """Invoke ``fetch_fn`` with tickers, ``symbol_overrides``, and ``fallback_usd_thb`` when supported."""
-    tickers = [p.ticker for p in pages]
+    tickers: list[str] = []
+    seen: set[str] = set()
+    for raw in [*(p.ticker for p in pages), *extra_tickers]:
+        clean = raw.strip().upper()
+        if clean and clean not in seen:
+            seen.add(clean)
+            tickers.append(clean)
     overrides = build_symbol_overrides(pages)
     try:
         sig = inspect.signature(fetch_fn)

@@ -28,6 +28,8 @@ from src.sync_prices import (
 
 logger = logging.getLogger(__name__)
 
+BENCHMARK_TICKER = "VOO"
+
 
 @dataclass(frozen=True)
 class HistorySyncResult:
@@ -44,6 +46,12 @@ class HistorySyncResult:
     active_holdings: int
     action: str  # "CREATED" | "UPDATED" | "UNCHANGED" | "WOULD_CREATE" | "WOULD_UPDATE"
     page_id: str | None = None
+    voo_price: float | None = None
+    voo_base_price: float | None = None
+    voo_return_pct: float | None = None
+    portfolio_base_pl_pct: float | None = None
+    portfolio_return_pct: float | None = None
+    alpha_vs_voo_pct: float | None = None
 
 
 def _resolve_snapshot_date(raw_date: str | date | None) -> str:
@@ -77,12 +85,16 @@ def run_sync_history(
     )
 
     cached_fx: float | None = None
+    stored_voo_base_price: float | None = None
+    stored_portfolio_base_pl_pct: float | None = None
     if str(config.db_path) != ":memory:" and config.db_path.exists():
         with Ledger.open_dry_run_copy(
             config.db_path,
             include_fees_in_cost=config.include_fees_in_cost,
         ) as ro_ledger:
             cached_fx = ro_ledger.get_cached_usd_thb()
+            stored_voo_base_price = ro_ledger.get_voo_base_price()
+            stored_portfolio_base_pl_pct = ro_ledger.get_portfolio_base_pl_pct()
 
     with lock_ctx:
         notion_ctx = (
@@ -106,6 +118,7 @@ def run_sync_history(
             snapshot = fetch_snapshot_for_pages(
                 fetch_fn,
                 eligible_pages,
+                extra_tickers=(BENCHMARK_TICKER,),
                 fallback_usd_thb=cached_fx,
             )
 
@@ -150,6 +163,50 @@ def run_sync_history(
             pl_usd = total_value_usd - total_cost_usd
             pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
 
+            voo_quote = snapshot.quotes.get(BENCHMARK_TICKER)
+            voo_price: float | None = (
+                voo_quote.price_usd if (voo_quote is not None and voo_quote.price_usd > 0) else None
+            )
+            voo_base_price = stored_voo_base_price
+            portfolio_base_pl_pct = stored_portfolio_base_pl_pct
+            voo_base_needs_persist = False
+            portfolio_base_needs_persist = False
+
+            earliest_voo: float | None = None
+            earliest_pl_pct: float | None = None
+            if (voo_base_price is None and voo_price is not None) or (
+                portfolio_base_pl_pct is None
+            ):
+                earliest_voo, earliest_pl_pct = notion.find_earliest_history_baseline(
+                    config.notion_history_db_id
+                )
+
+            if voo_base_price is None and voo_price is not None:
+                voo_base_price = earliest_voo if earliest_voo is not None else voo_price
+                voo_base_needs_persist = True
+
+            if portfolio_base_pl_pct is None:
+                portfolio_base_pl_pct = (
+                    earliest_pl_pct if earliest_pl_pct is not None else pl_pct
+                )
+                portfolio_base_needs_persist = True
+
+            voo_return_pct: float | None = (
+                (voo_price - voo_base_price) / voo_base_price
+                if (voo_price is not None and voo_base_price is not None and voo_base_price > 0)
+                else None
+            )
+            portfolio_return_pct: float | None = (
+                ((1.0 + pl_pct) / (1.0 + portfolio_base_pl_pct) - 1.0)
+                if (portfolio_base_pl_pct is not None and (1.0 + portfolio_base_pl_pct) > 0)
+                else None
+            )
+            alpha_vs_voo_pct: float | None = (
+                (portfolio_return_pct - voo_return_pct)
+                if (portfolio_return_pct is not None and voo_return_pct is not None)
+                else None
+            )
+
             desired_props = build_history_snapshot_properties(
                 snapshot_date=snap_date,
                 value_usd=total_value_usd,
@@ -158,6 +215,10 @@ def run_sync_history(
                 pl_usd=pl_usd,
                 pl_pct=pl_pct,
                 usd_thb=snapshot.usd_thb,
+                portfolio_return_pct=portfolio_return_pct,
+                voo_price=voo_price,
+                voo_return_pct=voo_return_pct,
+                alpha_vs_voo_pct=alpha_vs_voo_pct,
             )
 
             existing_page = notion.find_history_snapshot_page(
@@ -188,6 +249,17 @@ def run_sync_history(
                     action = "UPDATED"
 
         if not dry_run and str(config.db_path) != ":memory:":
+            if (voo_base_needs_persist and voo_base_price is not None) or (
+                portfolio_base_needs_persist and portfolio_base_pl_pct is not None
+            ):
+                with Ledger(
+                    config.db_path,
+                    include_fees_in_cost=config.include_fees_in_cost,
+                ) as rw_ledger:
+                    if voo_base_needs_persist and voo_base_price is not None:
+                        rw_ledger.set_voo_base_price(voo_base_price)
+                    if portfolio_base_needs_persist and portfolio_base_pl_pct is not None:
+                        rw_ledger.set_portfolio_base_pl_pct(portfolio_base_pl_pct)
             trim_log_file(config.db_path.parent / "cron.log")
 
     return HistorySyncResult(
@@ -202,26 +274,41 @@ def run_sync_history(
         active_holdings=active_counted,
         action=action,
         page_id=page_id,
+        voo_price=voo_price,
+        voo_base_price=voo_base_price,
+        voo_return_pct=voo_return_pct,
+        portfolio_base_pl_pct=portfolio_base_pl_pct,
+        portfolio_return_pct=portfolio_return_pct,
+        alpha_vs_voo_pct=alpha_vs_voo_pct,
     )
 
 
 def format_history_summary(result: HistorySyncResult) -> str:
     mode = "DRY-RUN (no Notion writes)" if result.dry_run else "LIVE"
     sign = "+" if result.pl_usd >= 0 else "-"
-    return "\n".join(
-        [
-            f"=== Dime! Portfolio History Snapshot [{mode}] ===",
-            f"Snapshot: {result.snapshot_date} | Action: {result.action} | Holdings: {result.active_holdings}",
-            (
-                f"Value USD: ${result.value_usd:,.2f} | Value THB: ฿{result.value_thb:,.2f} | "
-                f"Cost USD: ${result.cost_usd:,.2f}"
-            ),
-            (
-                f"P/L USD: {sign}${abs(result.pl_usd):,.2f} ({result.pl_pct * 100:+.2f}%) | "
-                f"USD/THB: {result.usd_thb:.4f}"
-            ),
+    lines = [
+        f"=== Dime! Portfolio History Snapshot [{mode}] ===",
+        f"Snapshot: {result.snapshot_date} | Action: {result.action} | Holdings: {result.active_holdings}",
+        (
+            f"Value USD: ${result.value_usd:,.2f} | Value THB: ฿{result.value_thb:,.2f} | "
+            f"Cost USD: ${result.cost_usd:,.2f}"
+        ),
+        (
+            f"P/L USD: {sign}${abs(result.pl_usd):,.2f} ({result.pl_pct * 100:+.2f}%) | "
+            f"USD/THB: {result.usd_thb:.4f}"
+        ),
+    ]
+    if result.voo_price is not None and result.voo_return_pct is not None:
+        base_str = f" (base ${result.voo_base_price:,.2f})" if result.voo_base_price else ""
+        bench_parts = [
+            f"VOO: ${result.voo_price:,.2f}{base_str} ({result.voo_return_pct * 100:+.2f}%)"
         ]
-    )
+        if result.portfolio_return_pct is not None:
+            bench_parts.append(f"Portfolio Return: {result.portfolio_return_pct * 100:+.2f}%")
+        if result.alpha_vs_voo_pct is not None:
+            bench_parts.append(f"Alpha vs VOO: {result.alpha_vs_voo_pct * 100:+.2f}%")
+        lines.append(" | ".join(bench_parts))
+    return "\n".join(lines)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

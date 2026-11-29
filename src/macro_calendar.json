@@ -1,0 +1,242 @@
+[
+  {
+    "date": "2026-01-13",
+    "event": "US CPI Release (Dec 2025)",
+    "details": "BLS Consumer Price Index for December 2025 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-01-13"
+  },
+  {
+    "date": "2026-01-28",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-01-28"
+  },
+  {
+    "date": "2026-02-11",
+    "event": "US CPI Release (Jan 2026)",
+    "details": "BLS Consumer Price Index for January 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-02-11"
+  },
+  {
+    "date": "2026-03-11",
+    "event": "US CPI Release (Feb 2026)",
+    "details": "BLS Consumer Price Index for February 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-03-11"
+  },
+  {
+    "date": "2026-03-18",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-03-18"
+  },
+  {
+    "date": "2026-04-10",
+    "event": "US CPI Release (Mar 2026)",
+    "details": "BLS Consumer Price Index for March 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-04-10"
+  },
+  {
+    "date": "2026-04-29",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-04-29"
+  },
+  {
+    "date": "2026-05-12",
+    "event": "US CPI Release (Apr 2026)",
+    "details": "BLS Consumer Price Index for April 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-05-12"
+  },
+  {
+    "date": "2026-06-10",
+    "event": "US CPI Release (May 2026)",
+    "details": "BLS Consumer Price Index for May 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-06-10"
+  },
+  {
+    "date": "2026-06-17",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-06-17"
+  },
+  {
+    "date": "2026-07-14",
+    "event": "US CPI Release (Jun 2026)",
+    "details": "BLS Consumer Price Index for June 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-07-14"
+  },
+  {
+    "date": "2026-07-29",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-07-29"
+  },
+  {
+    "date": "2026-08-12",
+    "event": "US CPI Release (Jul 2026)",
+    "details": "BLS Consumer Price Index for July 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-08-12"
+  },
+  {
+    "date": "2026-09-11",
+    "event": "US CPI Release (Aug 2026)",
+    "details": "BLS Consumer Price Index for August 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-09-11"
+  },
+  {
+    "date": "2026-09-16",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-09-16"
+  },
+  {
+    "date": "2026-10-14",
+    "event": "US CPI Release (Sep 2026)",
+    "details": "BLS Consumer Price Index for September 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-10-14"
+  },
+  {
+    "date": "2026-10-28",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-10-28"
+  },
+  {
+    "date": "2026-11-10",
+    "event": "US CPI Release (Oct 2026)",
+    "details": "BLS Consumer Price Index for October 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-11-10"
+  },
+  {
+    "date": "2026-12-09",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2026-12-09"
+  },
+  {
+    "date": "2026-12-10",
+    "event": "US CPI Release (Nov 2026)",
+    "details": "BLS Consumer Price Index for November 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2026-12-10"
+  },
+  {
+    "date": "2027-01-13",
+    "event": "US CPI Release (Dec 2026)",
+    "details": "BLS Consumer Price Index for December 2026 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-01-13"
+  },
+  {
+    "date": "2027-01-27",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-01-27"
+  },
+  {
+    "date": "2027-02-10",
+    "event": "US CPI Release (Jan 2027)",
+    "details": "BLS Consumer Price Index for January 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-02-10"
+  },
+  {
+    "date": "2027-03-10",
+    "event": "US CPI Release (Feb 2027)",
+    "details": "BLS Consumer Price Index for February 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-03-10"
+  },
+  {
+    "date": "2027-03-17",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-03-17"
+  },
+  {
+    "date": "2027-04-13",
+    "event": "US CPI Release (Mar 2027)",
+    "details": "BLS Consumer Price Index for March 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-04-13"
+  },
+  {
+    "date": "2027-04-28",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-04-28"
+  },
+  {
+    "date": "2027-05-12",
+    "event": "US CPI Release (Apr 2027)",
+    "details": "BLS Consumer Price Index for April 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-05-12"
+  },
+  {
+    "date": "2027-06-09",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-06-09"
+  },
+  {
+    "date": "2027-06-10",
+    "event": "US CPI Release (May 2027)",
+    "details": "BLS Consumer Price Index for May 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-06-10"
+  },
+  {
+    "date": "2027-07-13",
+    "event": "US CPI Release (Jun 2027)",
+    "details": "BLS Consumer Price Index for June 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-07-13"
+  },
+  {
+    "date": "2027-07-28",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-07-28"
+  },
+  {
+    "date": "2027-08-11",
+    "event": "US CPI Release (Jul 2027)",
+    "details": "BLS Consumer Price Index for July 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-08-11"
+  },
+  {
+    "date": "2027-09-14",
+    "event": "US CPI Release (Aug 2027)",
+    "details": "BLS Consumer Price Index for August 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-09-14"
+  },
+  {
+    "date": "2027-09-15",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-09-15"
+  },
+  {
+    "date": "2027-10-13",
+    "event": "US CPI Release (Sep 2027)",
+    "details": "BLS Consumer Price Index for September 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-10-13"
+  },
+  {
+    "date": "2027-10-27",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-10-27"
+  },
+  {
+    "date": "2027-11-10",
+    "event": "US CPI Release (Oct 2027)",
+    "details": "BLS Consumer Price Index for October 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-11-10"
+  },
+  {
+    "date": "2027-12-08",
+    "event": "FOMC Rate Decision",
+    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-12-08"
+  },
+  {
+    "date": "2027-12-10",
+    "event": "US CPI Release (Nov 2027)",
+    "details": "BLS Consumer Price Index for November 2027 (08:30 ET)",
+    "event_key": "MACRO:CPI:2027-12-10"
+  }
+]

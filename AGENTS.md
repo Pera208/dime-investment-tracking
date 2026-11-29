@@ -21,7 +21,8 @@ Gmail (no-reply@dime.co.th)
    ├── Confirmation Note PDFs ──▶ [sync_trades.py]  ──▶ SQLite (trades, holdings) ──▶ Notion Trade Logs + Holdings ──▶ Auto Price/KPI Refresh
    └── Monthly Statement PDFs ──▶ [sync_monthly.py] ──▶ Mutual Funds + Page 3 USD-CASH/Dividends + Offshore Share Reconciler
 Yahoo Finance (yfinance)      ──▶ [sync_prices.py]  ──▶ Notion Holdings (US + Gold GC=F + Cash FX) + KPI Cards + data/summary.json
-Daily EOD (06:00 ICT)         ──▶ [sync_history.py] ──▶ Notion Portfolio History
+Daily EOD (06:00 ICT)         ──▶ [sync_history.py]   ──▶ Notion Portfolio History (incl. VOO Benchmark)
+Weekly/Daily Catalysts        ──▶ [sync_catalysts.py] ──▶ Notion Dime Catalysts (Earnings + Ex-Div + FOMC/CPI Macro)
 Unified CLI                   ──▶ [python -m src.cli] (health, status, add-split, rename-ticker, sync-* wrappers)
 ```
 
@@ -37,6 +38,7 @@ NOTION_HOLDINGS_DB_ID=40c06c84a47e8025b1d9f0f125f26f45
 NOTION_TRADES_DB_ID=40c06c84a47e8031b5fcdccb03b927d6
 NOTION_HISTORY_DB_ID=42606c84a47e810fb9bce9d07083e7de
 NOTION_KPI_DB_ID=42606c84a47e8139abd6d205ca865f3e
+NOTION_CATALYSTS_DB_ID=42706c84a47e8138b188df261bd7273b
 
 GMAIL_ADDRESS=your_email@gmail.com
 GMAIL_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx
@@ -134,7 +136,7 @@ CREATE TABLE IF NOT EXISTS monthly_snapshots (
 );
 
 CREATE TABLE IF NOT EXISTS app_state (
-  key TEXT PRIMARY KEY,                 -- e.g., last_usd_thb, last_price_sync_at
+  key TEXT PRIMARY KEY,                 -- e.g., last_usd_thb, last_price_sync_at, voo_base_price, portfolio_base_pl_pct
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -227,6 +229,10 @@ CREATE TABLE IF NOT EXISTS app_state (
 - `P/L USD` (number)
 - `P/L %` (number — decimal)
 - `USD/THB` (number)
+- `Portfolio Return %` (number — 6 decimals; `(1 + current_pl_pct) / (1 + portfolio_base_pl_pct) - 1`, starting at `0.00%` on baseline date)
+- `VOO Price` (number — 2 decimals; always fetched in `sync_history.py`)
+- `VOO Return %` (number — 6 decimals; `(voo_price - voo_base_price) / voo_base_price`, starting at `0.00%` on baseline date)
+- `Alpha vs VOO %` (number — 6 decimals; `portfolio_return_pct - voo_return_pct`)
 
 ### `Dime KPI Cards` (`NOTION_KPI_DB_ID`)
 Update the 4 existing rows matched by `Order` (`1..4`):
@@ -235,6 +241,15 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - `Order = 3`: `Metric = "Unrealized P/L"`, `Value = "+$106.79 (+1.18%)"`, `Detail = "+฿3,633 · 23 active holdings"`
 - `Order = 4`: `Metric = "Sync Status"`, `Value = "Live · 16:45 ICT"`, `Detail = "Today +$24.10 (+0.26%)"`
 
+### `Dime Catalysts` (`NOTION_CATALYSTS_DB_ID` — optional)
+Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli sync-catalysts [--dry-run] [--days-ahead 60]`):
+- `Event` (title) — e.g., `NVDA Earnings`, `JAAA Ex-Dividend`, `FOMC Rate Decision`
+- `Date` (date) — ISO `YYYY-MM-DD`
+- `Type` (select) — `Earnings`, `Ex-Dividend`, `Macro`
+- `Ticker` (relation → `Dime Investment` — set for stock/ETF events, omitted for Macro)
+- `Details` (rich_text) — EPS/revenue estimates, dividend pay date, or macro release note
+- `Event Key` (rich_text) — deterministic key (e.g., `EARNINGS:NVDA:2027-02-26`, `EXDIV:JAAA:2026-12-01`, `MACRO:FOMC:2026-12-09`)
+
 ---
 
 ## 7. Engineering & API Constraints
@@ -242,9 +257,9 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
 - **NY Market-Hours Guard & Silent-Failure Visibility:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. It caches the last known live `USD/THB` rate in SQLite `app_state` (`last_usd_thb`) and falls back to it with a `WARNING` if `USDTHB=X` transiently fails. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed, `--force` is set, or a warning/error occurred — appending ` · ⚠️ Check cron.log` in `Detail` whenever fallback FX or a sync error happens. Live `sync_prices.py` runs also write an atomic `data/summary.json` snapshot.
 - **Auto Post-Trade/Split Price Refresh:** Live `sync_trades.py --sync-notion` and `sync_splits.py` runs automatically invoke `run_sync_prices(..., force=True)` whenever `>= 1` trade or split was synced to Notion (skipped in `--dry-run`).
-- **OCI Operational Safety (`src/ops.py` & `src/cli.py`):** All live sync/mutation commands acquire an `fcntl.flock` lock (`data/.sync.lock`), take rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned) before live writes, and keep `data/cron.log` trimmed under 2 MB. `python -m src.cli` provides unified commands: `health`, `status`, `add-split TICKER YYYY-MM-DD RATIO`, `rename-ticker OLD NEW`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, and `backfill`.
+- **OCI Operational Safety (`src/ops.py` & `src/cli.py`):** All live sync/mutation commands acquire an `fcntl.flock` lock (`data/.sync.lock`), take rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned) before live writes, and keep `data/cron.log` trimmed under 2 MB. `python -m src.cli` provides unified commands: `health`, `status`, `add-split TICKER YYYY-MM-DD RATIO`, `rename-ticker OLD NEW`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, `sync-catalysts`, and `backfill`.
 - **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`. `Asset Type == "Gold"` rows map to `GC=F` in the single `yf.download` batch.
-- **Dry-Run Flag:** Every sync/mutation script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `sync_splits.py`, `backfill.py`, `cli.py add-split`, `cli.py rename-ticker`) must support `--dry-run` so changes can be audited before writing to SQLite or Notion.
+- **Dry-Run Flag:** Every sync/mutation script (`sync_trades.py`, `sync_prices.py`, `sync_history.py`, `sync_monthly.py`, `sync_splits.py`, `sync_catalysts.py`, `backfill.py`, `cli.py add-split`, `cli.py rename-ticker`) must support `--dry-run` so changes can be audited before writing to SQLite or Notion.
 
 ---
 
@@ -255,6 +270,7 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 3. **Milestone 3 — Market Data & Notion Sync:** `market_data.py` (`yfinance` + `USDTHB=X`), `notion_sync.py`, `sync_prices.py`, `sync_history.py`.
 4. **Milestone 4 — KPI THB, Auto-Logos, Live Gold & Monthly Statement Reconciler:** THB P/L on KPI Card #3, one-time `yfinance` favicon/metadata on new tickers, quiet INFO skip + `processed_emails` marking for non-US confirmation notes, live Gold (`GC=F`) pricing, and `sync_monthly.py` (Page 2 Mutual Fund sync + Pages 5–6 Offshore share reconciler + `IGNORED_TICKERS`).
 5. **v2.0 Polish & Hardening:** Page 3 USD Cash/Dividends + `monthly_snapshots` + `USD-CASH` Notion upsert & live Cash FX sync, numeric Order ID sorting, internal `realized_pl_usd`, Effective Date + same-PDF partial fills, auto post-trade/split price refresh, cached `USD/THB` fallback + KPI Card #4 `⚠️ Check cron.log`, `data/summary.json`, `ops.py` (`flock`, 14-day rolling backups, 2 MB log trim), and unified `cli.py` (`health`, `status`, `add-split`, `rename-ticker`, sync wrappers).
+6. **v3.0 Catalysts Calendar & VOO Benchmark + Alpha:** Optional `NOTION_CATALYSTS_DB_ID`, `Portfolio Return %` + `VOO Price` + `VOO Return %` + `Alpha vs VOO %` benchmark tracking in `sync_history.py` (persisting `voo_base_price` and `portfolio_base_pl_pct` in SQLite `app_state`), `src/macro_calendar.json` (2026–2027 FOMC & US CPI dates), `src/sync_catalysts.py` (polite 0.5s per-ticker `yfinance` `.calendar` extraction + macro events + idempotent `Event Key` Notion upserts), and `python -m src.cli sync-catalysts`.
 
 ---
 
@@ -344,3 +360,15 @@ Update the 4 existing rows matched by `Order` (`1..4`):
   - Added `fcntl.flock` locking (`data/.sync.lock`), rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned), and 2 MB log trimming (`data/cron.log`) across all sync commands.
   - Added unified CLI `python -m src.cli` (`health`, `status`, `add-split`, `rename-ticker`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, `backfill`).
 - **Verification:** Added comprehensive 100% local & mocked `pytest` tests across `tests/test_parser.py`, `tests/test_ledger.py`, `tests/test_market_and_notion.py`, `tests/test_monthly_sync.py`, and new `tests/test_ops_and_cli.py` (all 64 tests passing locally with zero live credentials).
+
+### 2026-11-28 — v3.0 Catalysts Calendar + VOO Benchmark
+- **Config (`src/config.py`, `.env.example`):** Added optional `NOTION_CATALYSTS_DB_ID` (`Config.notion_catalysts_db_id`, default `""`, `.env.example` value `42706c84a47e8138b188df261bd7273b`).
+- **VOO Benchmark & Alpha in Daily History (`src/sync_history.py`, `src/sync_prices.py`, `src/notion_sync.py`, `src/ledger.py`):**
+  - `sync_history.py` always ensures `VOO` is included in its market data fetch via `extra_tickers=("VOO",)`.
+  - Persists baseline `voo_base_price` and `portfolio_base_pl_pct` in SQLite `app_state` on the first live run (checking earliest Notion `Dime Portfolio History` baseline first if already present, otherwise adopting current `VOO` price and current `P/L %`), computes `voo_return_pct = (voo_price - voo_base_price) / voo_base_price`, `portfolio_return_pct = (1 + current_pl_pct) / (1 + portfolio_base_pl_pct) - 1`, and `alpha_vs_voo_pct = portfolio_return_pct - voo_return_pct`, and writes `Portfolio Return %` (6 decimals), `VOO Price` (2 decimals), `VOO Return %` (6 decimals), and `Alpha vs VOO %` (6 decimals) in `build_history_snapshot_properties()`.
+- **Upcoming Catalysts Sync (`src/market_data.py`, `src/macro_calendar.json`, `src/sync_catalysts.py`, `src/notion_sync.py`, `src/cli.py`):**
+  - Added 2026–2027 FOMC Rate Decision and US CPI release dates in `src/macro_calendar.json`.
+  - Added `fetch_ticker_calendar()` in `src/market_data.py` (handling dict & DataFrame `.calendar` outputs, date lists, and graceful per-ticker error handling).
+  - Added `src/sync_catalysts.py` (`--dry-run`, `--days-ahead 60`, `sync_lock`-protected, polite `0.5s` delay between active US holdings) extracting Earnings (Individual Stock only) and Ex-Dividend (all active US holdings) + Macro events within `[today, today + days_ahead]`, and idempotently upserting into Notion `Dime Catalysts` keyed by `Event Key` with `diff_notion_properties` and rate throttling.
+  - Wired `sync-catalysts` into `src/cli.py` (`python -m src.cli sync-catalysts [--dry-run] [--days-ahead 60]`).
+- **Verification:** Added 100% local & mocked `pytest` tests covering `NOTION_CATALYSTS_DB_ID`, VOO benchmark indexing & persistence across runs, `yfinance` calendar extraction (earnings, ex-div, ETF earnings exclusion, graceful per-ticker failure), macro calendar window filtering, idempotent `Event Key` upserts (`--dry-run`, create, diff-skip, update), and `cli.py sync-catalysts` dispatch.

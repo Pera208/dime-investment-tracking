@@ -462,6 +462,7 @@ def test_cli_wrapper_subcommands_dispatch_arguments(monkeypatch: pytest.MonkeyPa
         "sync-splits",
         "sync-history",
         "sync-monthly",
+        "sync-catalysts",
         "backfill",
     ):
         monkeypatch.setitem(
@@ -478,5 +479,6 @@ def test_cli_wrapper_subcommands_dispatch_arguments(monkeypatch: pytest.MonkeyPa
         ("sync-splits", ["--dry-run"]),
         ("sync-history", ["--dry-run"]),
         ("sync-monthly", ["--dry-run"]),
+        ("sync-catalysts", ["--dry-run"]),
         ("backfill", ["--dry-run"]),
     ]

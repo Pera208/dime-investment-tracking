@@ -996,6 +996,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             quotes={
                 "SCHG": Quote("SCHG", "SCHG", price_usd=35.0, prev_close_usd=34.0, daily_change_pct=0.0294),
                 "MTS-GOLD": Quote("MTS-GOLD", "GC=F", price_usd=2500.0, prev_close_usd=2480.0, daily_change_pct=0.0081),
+                "VOO": Quote("VOO", "VOO", price_usd=669.79, prev_close_usd=665.00, daily_change_pct=0.0072),
             },
         )
 
@@ -1004,6 +1005,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     # Value THB = 11,900 (SCHG) + 8,500 (MTS-GOLD = 250 * 34) + 18,500 (MF) = 38,900.0
     # Cost USD  = 300 (SCHG) + 200 (MTS-GOLD) + 500 (MF) = 1,000.0
     # P/L USD   = +150.0, P/L % = 0.15, active_holdings = 3
+    # Baseline day: Portfolio Return % = 0.0, VOO Price = 669.79, VOO Return % = 0.0, Alpha vs VOO % = 0.0
 
     # 1. Dry-run when snapshot does not exist -> WOULD_CREATE, 0 writes
     http1 = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
@@ -1015,7 +1017,7 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
             notion_client=notion,
             market_fetcher=_fake_fetcher,
         )
-    assert fetched_tickers == ["SCHG", "MTS-GOLD"]
+    assert fetched_tickers == ["SCHG", "MTS-GOLD", "VOO"]
     assert captured_overrides == {"MTS-GOLD": "GC=F"}
     assert r_dry.action == "WOULD_CREATE"
     assert r_dry.active_holdings == 3
@@ -1024,6 +1026,10 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     assert r_dry.cost_usd == pytest.approx(1000.0)
     assert r_dry.pl_usd == pytest.approx(150.0)
     assert r_dry.pl_pct == pytest.approx(0.15)
+    assert r_dry.voo_price == pytest.approx(669.79)
+    assert r_dry.voo_return_pct == pytest.approx(0.0)
+    assert r_dry.portfolio_return_pct == pytest.approx(0.0)
+    assert r_dry.alpha_vs_voo_pct == pytest.approx(0.0)
     assert writes == []
 
     # 2. Live run -> CREATED
@@ -1047,6 +1053,10 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
     assert created_props["P/L USD"]["number"] == pytest.approx(150.0)
     assert created_props["P/L %"]["number"] == pytest.approx(0.15)
     assert created_props["USD/THB"]["number"] == pytest.approx(34.0)
+    assert created_props["Portfolio Return %"]["number"] == pytest.approx(0.0)
+    assert created_props["VOO Price"]["number"] == pytest.approx(669.79)
+    assert created_props["VOO Return %"]["number"] == pytest.approx(0.0)
+    assert created_props["Alpha vs VOO %"]["number"] == pytest.approx(0.0)
 
     # 3. Re-run with same existing snapshot -> UNCHANGED (diff-skipped, 0 new writes)
     history_pages.append(
@@ -1061,6 +1071,10 @@ def test_sync_history_creates_updates_and_respects_dry_run(tmp_path: Path) -> No
                 "P/L USD": {"type": "number", "number": 150.0},
                 "P/L %": {"type": "number", "number": 0.15},
                 "USD/THB": {"type": "number", "number": 34.0},
+                "Portfolio Return %": {"type": "number", "number": 0.0},
+                "VOO Price": {"type": "number", "number": 669.79},
+                "VOO Return %": {"type": "number", "number": 0.0},
+                "Alpha vs VOO %": {"type": "number", "number": 0.0},
             },
         }
     )

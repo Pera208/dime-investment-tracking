@@ -946,6 +946,37 @@ class Ledger:
         if rate > 0:
             self.set_state("last_usd_thb", f"{float(rate):.6f}")
 
+    def get_voo_base_price(self) -> float | None:
+        raw = self.get_state("voo_base_price")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            return val if val > 0 else None
+        except ValueError:
+            return None
+
+    def set_voo_base_price(self, price: float) -> None:
+        if price > 0:
+            self.set_state("voo_base_price", f"{float(price):.6f}")
+
+    def get_portfolio_base_pl_pct(self) -> float | None:
+        raw = self.get_state("portfolio_base_pl_pct")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            if val != val or val <= -1.0:
+                return None
+            return val
+        except ValueError:
+            return None
+
+    def set_portfolio_base_pl_pct(self, pl_pct: float) -> None:
+        val = float(pl_pct)
+        if val == val and val > -1.0:
+            self.set_state("portfolio_base_pl_pct", f"{val:.8f}")
+
     # ------------------------------------------------------------------
     # Atomic ticker rename
     # ------------------------------------------------------------------

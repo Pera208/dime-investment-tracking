@@ -42,6 +42,7 @@ class Config:
     dime_pdf_password: str = ""
     include_fees_in_cost: bool = True
     ignored_tickers: frozenset[str] = frozenset()
+    fred_api_key: str = ""
 
     def has_notion_credentials(self) -> bool:
         return bool(
@@ -89,4 +90,5 @@ def load_config(
         dime_pdf_password=os.getenv("DIME_PDF_PASSWORD", "").strip(),
         include_fees_in_cost=_parse_bool(os.getenv("INCLUDE_FEES_IN_COST"), default=True),
         ignored_tickers=_parse_ticker_set(os.getenv("IGNORED_TICKERS")),
+        fred_api_key=os.getenv("FRED_API_KEY", "").strip(),
     )

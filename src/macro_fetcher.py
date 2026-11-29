@@ -13,10 +13,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -27,12 +29,16 @@ NY_TZ = ZoneInfo("America/New_York")
 
 FED_FOMC_URL = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 BLS_CPI_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
+FRED_CPI_RELEASE_DATES_URL = "https://api.stlouisfed.org/fred/release/dates"
+FRED_CPI_RELEASE_ID = 10
 DEFAULT_MACRO_CALENDAR_PATH = Path(__file__).resolve().parent / "macro_calendar.json"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+_API_KEY_PARAM_RE = re.compile(r"(api_key=)[^&\s'\"]+", re.IGNORECASE)
 
 _HTML_VOID_TAGS = frozenset(
     {
@@ -328,6 +334,59 @@ def parse_bls_cpi_html(html_text: str) -> list[RawMacroEvent]:
     return sorted(events_by_key.values(), key=lambda e: (e.event_date, e.event_key))
 
 
+def _redact_api_key(text: str, secret: str = "") -> str:
+    """Redact any ``api_key=...`` parameter or raw secret value from error/log messages."""
+    redacted = _API_KEY_PARAM_RE.sub(r"\1REDACTED", text)
+    if secret:
+        redacted = redacted.replace(secret, "REDACTED")
+    return redacted
+
+
+def parse_fred_cpi_json(payload: Mapping[str, Any]) -> list[RawMacroEvent]:
+    """Parse FRED ``release/dates`` JSON payload for US CPI (release_id=10).
+
+    Derives the reference month as the calendar month prior to each release date
+    (e.g., ``2026-12-10`` -> ``Nov 2026`` / ``November 2026``; ``2027-01-13`` ->
+    ``Dec 2026`` / ``December 2026``).
+    """
+    if not isinstance(payload, Mapping):
+        return []
+    raw_dates = payload.get("release_dates")
+    if not isinstance(raw_dates, list):
+        return []
+
+    events_by_key: dict[str, RawMacroEvent] = {}
+    for entry in raw_dates:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_date = str(entry.get("date") or "").strip()
+        if not raw_date:
+            continue
+        try:
+            release_date = date.fromisoformat(raw_date[:10])
+        except ValueError:
+            continue
+
+        if release_date.month == 1:
+            ref_year = release_date.year - 1
+            ref_month_num = 12
+        else:
+            ref_year = release_date.year
+            ref_month_num = release_date.month - 1
+
+        short_ref = f"{_MONTH_SHORT_NAMES[ref_month_num]} {ref_year}"
+        full_ref = f"{_MONTH_FULL_NAMES[ref_month_num]} {ref_year}"
+        event_key = f"MACRO:CPI:{release_date.isoformat()}"
+        events_by_key[event_key] = RawMacroEvent(
+            event_date=release_date,
+            event=f"US CPI Release ({short_ref})",
+            details=f"BLS Consumer Price Index for {full_ref} (08:30 ET)",
+            event_key=event_key,
+        )
+
+    return sorted(events_by_key.values(), key=lambda e: (e.event_date, e.event_key))
+
+
 def load_static_macro_events(
     macro_calendar_path: str | Path | None = None,
 ) -> list[RawMacroEvent]:
@@ -371,14 +430,17 @@ def fetch_macro_events(
     *,
     macro_calendar_path: str | Path | None = None,
     use_live: bool = True,
+    fred_api_key: str = "",
     client: httpx.Client | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> list[RawMacroEvent]:
-    """Fetch official FOMC + BLS CPI schedules live, falling back per-source to static JSON.
+    """Fetch official FOMC + US CPI schedules live, falling back per-source to static JSON.
 
     If ``use_live`` is ``False``, loads directly from ``src/macro_calendar.json``.
-    Otherwise attempts live HTTP requests to Fed and BLS independently; any failure or
-    empty parse logs a ``WARNING`` and falls back to the static JSON entries for that source.
+    Otherwise:
+    - FOMC: fetches Federal Reserve ``fomccalendars.htm``, falling back to static JSON.
+    - US CPI: tries FRED API (``release_id=10``) first when ``fred_api_key`` is configured,
+      then BLS ``cpi.htm``, and finally ``src/macro_calendar.json``.
     """
     static_events = load_static_macro_events(macro_calendar_path)
     if not use_live:
@@ -405,6 +467,7 @@ def fetch_macro_events(
 
     fomc_events: list[RawMacroEvent] = []
     cpi_events: list[RawMacroEvent] = []
+    clean_fred_key = fred_api_key.strip()
     try:
         # 1. Federal Reserve FOMC Calendar
         try:
@@ -426,25 +489,55 @@ def fetch_macro_events(
             )
             fomc_events = static_fomc
 
-        # 2. BLS US CPI Schedule
-        try:
-            resp_bls = http.get(BLS_CPI_URL)
-            resp_bls.raise_for_status()
-            parsed_cpi = parse_bls_cpi_html(resp_bls.text)
-            if parsed_cpi:
-                cpi_events = parsed_cpi
-            else:
+        # 2. US CPI Schedule: FRED API (if key provided) -> BLS HTML -> static JSON
+        if clean_fred_key:
+            try:
+                resp_fred = http.get(
+                    FRED_CPI_RELEASE_DATES_URL,
+                    params={
+                        "release_id": FRED_CPI_RELEASE_ID,
+                        "include_release_dates_with_no_data": "true",
+                        "sort_order": "desc",
+                        "limit": 50,
+                        "file_type": "json",
+                        "api_key": clean_fred_key,
+                    },
+                )
+                resp_fred.raise_for_status()
+                parsed_fred_cpi = parse_fred_cpi_json(resp_fred.json())
+                if parsed_fred_cpi:
+                    cpi_events = parsed_fred_cpi
+                else:
+                    logger.warning(
+                        "Parsed 0 CPI dates from FRED release/dates (release_id=%d); falling back to BLS.",
+                        FRED_CPI_RELEASE_ID,
+                    )
+            except Exception as exc:
+                safe_err = _redact_api_key(str(exc), clean_fred_key)
                 logger.warning(
-                    "Parsed 0 CPI dates from %s; falling back to static macro_calendar.json.",
-                    BLS_CPI_URL,
+                    "Live FRED CPI schedule fetch failed (%s); falling back to BLS.",
+                    safe_err,
+                )
+
+        if not cpi_events:
+            try:
+                resp_bls = http.get(BLS_CPI_URL)
+                resp_bls.raise_for_status()
+                parsed_cpi = parse_bls_cpi_html(resp_bls.text)
+                if parsed_cpi:
+                    cpi_events = parsed_cpi
+                else:
+                    logger.warning(
+                        "Parsed 0 CPI dates from %s; falling back to static macro_calendar.json.",
+                        BLS_CPI_URL,
+                    )
+                    cpi_events = static_cpi
+            except Exception as exc:
+                logger.warning(
+                    "Live BLS CPI schedule fetch failed (%s); falling back to static macro_calendar.json.",
+                    exc,
                 )
                 cpi_events = static_cpi
-        except Exception as exc:
-            logger.warning(
-                "Live BLS CPI schedule fetch failed (%s); falling back to static macro_calendar.json.",
-                exc,
-            )
-            cpi_events = static_cpi
     finally:
         if owns_client:
             http.close()

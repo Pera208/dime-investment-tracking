@@ -211,17 +211,19 @@ def load_macro_catalysts(
     end_date: date,
     macro_calendar_path: str | Path | None = None,
     use_live: bool = False,
+    fred_api_key: str = "",
     http_client: httpx.Client | None = None,
 ) -> list[CatalystItem]:
     """Load upcoming Macro events (FOMC, US CPI) within ``[start_date, end_date]`` with ET timestamps.
 
-    When ``use_live`` is ``True``, fetches official Federal Reserve & BLS schedules first and
+    When ``use_live`` is ``True``, fetches official Federal Reserve & FRED/BLS schedules first and
     falls back per-source to ``src/macro_calendar.json``. Defaults to static JSON when called
     directly so offline callers and unit tests stay deterministic.
     """
     raw_events = fetch_macro_events(
         macro_calendar_path=macro_calendar_path,
         use_live=use_live,
+        fred_api_key=fred_api_key,
         client=http_client,
     )
     items: list[CatalystItem] = []
@@ -340,6 +342,7 @@ def run_sync_catalysts(
                 end_date=end_date,
                 macro_calendar_path=macro_calendar_path,
                 use_live=use_live_macro,
+                fred_api_key=config.fred_api_key,
                 http_client=macro_http_client,
             )
             for item in macro_items:
@@ -449,6 +452,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = build_arg_parser().parse_args(argv)
     config = load_config()
     result = run_sync_catalysts(

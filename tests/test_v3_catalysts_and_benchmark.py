@@ -17,10 +17,13 @@ from src.ledger import Ledger
 from src.macro_fetcher import (
     BLS_CPI_URL,
     FED_FOMC_URL,
+    FRED_CPI_RELEASE_DATES_URL,
+    FRED_CPI_RELEASE_ID,
     fetch_macro_events,
     format_macro_event_datetime,
     parse_bls_cpi_html,
     parse_fed_fomc_html,
+    parse_fred_cpi_json,
 )
 from src.market_data import MarketSnapshot, Quote, TickerCalendar, fetch_ticker_calendar
 from src.notion_sync import (
@@ -1116,4 +1119,187 @@ def test_earnings_bmo_amc_timing_detection_and_details_formatting(tmp_path: Path
     assert details_by_key["EARNINGS:JPM:2026-12-18"].startswith("BMO · EPS Est: $1.25")
     assert details_by_key["EARNINGS:NVDA:2026-12-18"].startswith("AMC · EPS Est: $0.85")
     assert not details_by_key["EARNINGS:MSFT:2026-12-18"].startswith(("BMO", "AMC"))
+
+
+# ---------------------------------------------------------------------------
+# 9. FRED API Support for Live US CPI Release Dates
+# ---------------------------------------------------------------------------
+
+
+def test_config_loads_optional_fred_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    assert load_config(load_dotenv_file=False).fred_api_key == ""
+
+    monkeypatch.setenv("FRED_API_KEY", "  fred_secret_key_12345  ")
+    assert load_config(load_dotenv_file=False).fred_api_key == "fred_secret_key_12345"
+
+
+def test_parse_fred_cpi_json_derives_prior_month_including_jan_to_dec_rollover() -> None:
+    payload = {
+        "release_dates": [
+            {"release_id": 10, "date": "2027-01-13"},
+            {"release_id": 10, "date": "2026-12-10"},
+            {"release_id": 10, "date": "2026-12-10"},  # duplicate ignored
+            {"release_id": 10, "date": "not-a-date"},  # malformed ignored
+            {"release_id": 10, "date": ""},
+        ]
+    }
+    events = parse_fred_cpi_json(payload)
+    assert len(events) == 2
+
+    dec_ev, jan_ev = events
+    assert dec_ev.event_date == date(2026, 12, 10)
+    assert dec_ev.event == "US CPI Release (Nov 2026)"
+    assert dec_ev.details == "BLS Consumer Price Index for November 2026 (08:30 ET)"
+    assert dec_ev.event_key == "MACRO:CPI:2026-12-10"
+
+    # January release reports December of the prior year!
+    assert jan_ev.event_date == date(2027, 1, 13)
+    assert jan_ev.event == "US CPI Release (Dec 2026)"
+    assert jan_ev.details == "BLS Consumer Price Index for December 2026 (08:30 ET)"
+    assert jan_ev.event_key == "MACRO:CPI:2027-01-13"
+
+
+def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "SUPER_SECRET_FRED_KEY_987654321"
+    requested_urls: list[str] = []
+    seen_fred_params: dict[str, str] = {}
+
+    # 1. FRED succeeds -> uses FRED CPI dates, never calls BLS, sends exact query params
+    def _fred_ok(request: httpx.Request) -> httpx.Response:
+        base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        requested_urls.append(base)
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if base == FRED_CPI_RELEASE_DATES_URL:
+            seen_fred_params.update(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "release_dates": [
+                        {"release_id": 10, "date": "2026-12-11"},
+                        {"release_id": 10, "date": "2027-01-14"},
+                    ]
+                },
+            )
+        raise AssertionError(f"Should not have requested {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(_fred_ok)) as http_ok:
+        events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_ok)
+
+    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL]
+    assert seen_fred_params == {
+        "release_id": str(FRED_CPI_RELEASE_ID),
+        "include_release_dates_with_no_data": "true",
+        "sort_order": "desc",
+        "limit": "50",
+        "file_type": "json",
+        "api_key": secret_key,
+    }
+    keys = {e.event_key for e in events}
+    assert "MACRO:CPI:2026-12-11" in keys
+    assert "MACRO:CPI:2027-01-14" in keys
+
+    # 2. FRED fails (HTTP 400 with api_key in URL) -> falls back to BLS HTML & NEVER leaks api_key in logs
+    requested_urls.clear()
+    caplog.clear()
+
+    def _fred_fails_bls_ok(request: httpx.Request) -> httpx.Response:
+        base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        requested_urls.append(base)
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if base == FRED_CPI_RELEASE_DATES_URL:
+            return httpx.Response(400, json={"error_message": f"Bad key {secret_key}"})
+        if base == BLS_CPI_URL:
+            return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_fred_fails_bls_ok)) as http_fb_bls,
+        caplog.at_level(logging.WARNING, logger="src.macro_fetcher"),
+    ):
+        bls_events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_fb_bls)
+
+    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL, BLS_CPI_URL]
+    assert "MACRO:CPI:2026-09-11" in {e.event_key for e in bls_events}  # from BLS HTML
+    assert len(caplog.records) >= 1
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_key not in combined_logs
+    assert "api_key=REDACTED" in combined_logs
+
+    # 3. Both FRED and BLS fail -> falls back to static macro_calendar.json & NEVER leaks api_key
+    requested_urls.clear()
+    caplog.clear()
+
+    def _fred_and_bls_fail(request: httpx.Request) -> httpx.Response:
+        base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        requested_urls.append(base)
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if base == FRED_CPI_RELEASE_DATES_URL:
+            return httpx.Response(500, text="Internal Server Error")
+        if base == BLS_CPI_URL:
+            return httpx.Response(403, text="Forbidden")
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_fred_and_bls_fail)) as http_fb_json,
+        caplog.at_level(logging.WARNING, logger="src.macro_fetcher"),
+    ):
+        json_events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_fb_json)
+
+    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL, BLS_CPI_URL]
+    json_keys = {e.event_key for e in json_events}
+    assert "MACRO:CPI:2026-12-10" in json_keys  # from static macro_calendar.json
+    assert "MACRO:CPI:2027-01-13" in json_keys  # from static macro_calendar.json
+    combined_logs_2 = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_key not in combined_logs_2
+
+    # 4. End-to-end run_sync_catalysts wires config.fred_api_key into live macro fetch
+    cfg = Config(
+        db_path=tmp_path / "portfolio.db",
+        notion_token="ntn_test",
+        notion_holdings_db_id="db-holdings",
+        notion_catalysts_db_id="db-catalysts",
+        fred_api_key=secret_key,
+    )
+    notion_writes: list[dict[str, Any]] = []
+
+    def _notion_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/databases/db-holdings/query":
+            return httpx.Response(200, json={"results": [], "has_more": False})
+        if request.url.path == "/v1/databases/db-catalysts/query":
+            return httpx.Response(200, json={"results": [], "has_more": False})
+        body = json.loads(request.content.decode("utf-8"))
+        notion_writes.append(body)
+        return httpx.Response(200, json={"id": f"cat-{len(notion_writes)}"})
+
+    with (
+        httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_notion_handler)) as http_n,
+        httpx.Client(transport=httpx.MockTransport(_fred_ok)) as http_macro,
+        NotionSyncClient("ntn_test", client=http_n, sleep_fn=lambda _: None) as notion,
+    ):
+        run_sync_catalysts(
+            cfg,
+            dry_run=False,
+            days_ahead=30,
+            today=date(2026, 11, 28),
+            use_live_macro=True,
+            macro_http_client=http_macro,
+            notion_client=notion,
+            sleep_fn=lambda _: None,
+        )
+
+    by_key = {
+        b["properties"]["Event Key"]["rich_text"][0]["text"]["content"]: b
+        for b in notion_writes
+    }
+    assert "MACRO:CPI:2026-12-11" in by_key
+    assert by_key["MACRO:CPI:2026-12-11"]["properties"]["Date"]["date"]["start"] == "2026-12-11T08:30:00-05:00"
+    assert by_key["MACRO:CPI:2026-12-11"]["icon"] == {"type": "emoji", "emoji": "📊"}
+
 

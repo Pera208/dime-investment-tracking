@@ -45,6 +45,7 @@ GMAIL_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx
 DIME_PDF_PASSWORD=                  # Optional: only used if PDF is encrypted
 INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gross Amount ($146.81)
 IGNORED_TICKERS=                    # Optional: comma-separated tickers to skip in sync_monthly.py (e.g., KKP US500-UH-E)
+FRED_API_KEY=                       # Optional: FRED API key for live US CPI release dates (priority before BLS HTML & static JSON)
 ```
 
 ---
@@ -249,7 +250,7 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
 - `Ticker` (relation → `Dime Investment` — set for stock/ETF events, omitted for Macro)
 - `Details` (rich_text) — EPS/revenue estimates (prefixed with `BMO` / `AMC` when confirmed), dividend pay date, or macro release note
 - `Event Key` (rich_text) — deterministic key (e.g., `EARNINGS:NVDA:2027-02-26`, `EXDIV:JAAA:2026-12-01`, `MACRO:FOMC:2026-12-09`)
-- **Icons & Release Times (v3.1):** Stock/ETF catalysts inherit normalized `external`/`emoji` icons from `Dime Investment` (ignoring expiring Notion `file` S3 icons; falling back to `📈` Earnings / `💵` Ex-Dividend), Macro events use `🏛️` (FOMC) / `📊` (CPI), and existing rows with missing or changed icons are backfilled automatically. Macro events fetch live from official Federal Reserve (`fomccalendars.htm`) & BLS (`cpi.htm`) schedules via `src/macro_fetcher.py` (falling back per-source to `src/macro_calendar.json`) and store timezone-aware ET release timestamps (`14:00` ET FOMC, `08:30` ET CPI; diff-normalized to UTC instants so Notion offset/Z formatting never thrashes).
+- **Icons & Release Times (v3.1):** Stock/ETF catalysts inherit normalized `external`/`emoji` icons from `Dime Investment` (ignoring expiring Notion `file` S3 icons; falling back to `📈` Earnings / `💵` Ex-Dividend), Macro events use `🏛️` (FOMC) / `📊` (CPI), and existing rows with missing or changed icons are backfilled automatically. Macro events fetch live from official Federal Reserve (`fomccalendars.htm`) and US CPI via FRED API (`release_id=10`, when optional `FRED_API_KEY` is configured) → BLS (`cpi.htm`) → `src/macro_calendar.json` via `src/macro_fetcher.py` (never logging `api_key`) and store timezone-aware ET release timestamps (`14:00` ET FOMC, `08:30` ET CPI; diff-normalized to UTC instants so Notion offset/Z formatting never thrashes).
 
 ---
 
@@ -385,3 +386,11 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
   - Formatted Macro events with DST-aware `America/New_York` ISO timestamps (`14:00:00` ET for FOMC, `08:30:00` ET for CPI) and updated `diff_notion_properties()` to upgrade date-only rows while diff-skipping equivalent UTC instants regardless of Notion's `.000-05:00` / `.000Z` formatting.
   - Added confirmed non-midnight ET `BMO` (`<09:30 ET`) / `AMC` (`>=16:00 ET`) detection in `fetch_ticker_calendar()` and prefixed `Details` when confirmed.
 - **Verification:** Expanded `tests/test_v3_catalysts_and_benchmark.py` (100% local & mocked, zero live HTTP calls) covering icon normalization/backfills, Fed+BLS HTML parsing & per-source fallback, EST/EDT timestamps & Notion date diffing, and BMO/AMC earnings timing.
+
+### 2026-11-28 — FRED API Support for Live US CPI Release Dates
+- **Config (`src/config.py`, `.env.example`):** Added optional `fred_api_key: str = ""` loaded from `FRED_API_KEY` (stripped) and documented blank `FRED_API_KEY=` in `.env.example`.
+- **FRED CPI Fetcher (`src/macro_fetcher.py`, `src/sync_catalysts.py`):**
+  - Added `FRED_CPI_RELEASE_DATES_URL`, `FRED_CPI_RELEASE_ID = 10`, and `parse_fred_cpi_json()` deriving the prior calendar month as reference month (handling Jan → Dec prior-year rollover).
+  - Updated `fetch_macro_events(..., fred_api_key=...)` CPI priority order to: FRED API (if `fred_api_key` configured) → BLS HTML (`BLS_CPI_URL`) → `src/macro_calendar.json`, redacting `api_key=...` and the raw key value from any logged warning/exception.
+  - Wired `config.fred_api_key` through `sync_catalysts.py` and silenced `httpx`/`httpcore` loggers to `WARNING` in `sync_catalysts.main()` so query strings with `api_key` never leak to `cron.log`.
+- **Verification:** Added local mocked unit tests in `tests/test_v3_catalysts_and_benchmark.py` covering `FRED_API_KEY` config loading, `parse_fred_cpi_json()` (including Jan → Dec rollover), FRED-first CPI fetch, fallback to BLS and static JSON on FRED errors, and verifying the API key never appears in warning logs.

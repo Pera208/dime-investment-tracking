@@ -587,9 +587,10 @@ def test_sync_prices_enforces_asset_type_guard_diff_skips_and_updates_kpi_cards(
 def test_ny_market_hours_guard_skips_off_hours_and_weekend_unless_forced(tmp_path: Path) -> None:
     # Direct boundary checks in America/New_York
     assert is_ny_market_hours(datetime(2026, 11, 23, 9, 30, tzinfo=NY_TZ)) is True   # Mon open
-    assert is_ny_market_hours(datetime(2026, 11, 27, 16, 30, tzinfo=NY_TZ)) is True  # Fri close
+    assert is_ny_market_hours(datetime(2026, 11, 26, 10, 30, tzinfo=NY_TZ)) is False  # Thanksgiving
+    assert is_ny_market_hours(datetime(2026, 11, 27, 13, 30, tzinfo=NY_TZ)) is True  # Early close + 30 min
     assert is_ny_market_hours(datetime(2026, 11, 27, 9, 29, tzinfo=NY_TZ)) is False  # Fri pre-open
-    assert is_ny_market_hours(datetime(2026, 11, 27, 16, 31, tzinfo=NY_TZ)) is False # Fri after-close
+    assert is_ny_market_hours(datetime(2026, 11, 27, 13, 31, tzinfo=NY_TZ)) is False # Outside early close window
     assert is_ny_market_hours(datetime(2026, 11, 28, 12, 0, tzinfo=NY_TZ)) is False  # Saturday
     assert is_ny_market_hours(datetime(2026, 11, 29, 12, 0, tzinfo=NY_TZ)) is False  # Sunday
 

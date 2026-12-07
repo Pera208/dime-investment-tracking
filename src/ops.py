@@ -23,11 +23,11 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from src.config import DEFAULT_BACKUP_KEEP_DAYS, DEFAULT_CRON_LOG_MAX_BYTES, DEFAULT_DB_PATH
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOCK_FILENAME = ".sync.lock"
-DEFAULT_BACKUP_KEEP_DAYS = 14
-DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB
 _BACKUP_FILE_RE = re.compile(r"^portfolio-(\d{4}-\d{2}-\d{2})\.db$")
 _LOG_ERROR_RE = re.compile(r"(?:\bERROR\b|\bCRITICAL\b|Traceback \(most recent call last\))")
 
@@ -36,10 +36,10 @@ class SyncLockError(RuntimeError):
     """Raised when a non-blocking sync lock cannot be acquired."""
 
 
-def default_lock_path(db_path: str | Path = "data/portfolio.db") -> Path:
+def default_lock_path(db_path: str | Path = DEFAULT_DB_PATH) -> Path:
     """Return the ``.sync.lock`` path alongside the target SQLite database."""
     if str(db_path) == ":memory:":
-        return Path("data") / DEFAULT_LOCK_FILENAME
+        return DEFAULT_DB_PATH.parent / DEFAULT_LOCK_FILENAME
     return Path(db_path).parent / DEFAULT_LOCK_FILENAME
 
 
@@ -50,7 +50,7 @@ def sync_lock(
     blocking: bool = True,
 ) -> Iterator[Path]:
     """Acquire an exclusive ``fcntl.flock`` lock to prevent overlapping cron jobs."""
-    target = Path(lock_path) if lock_path is not None else Path("data") / DEFAULT_LOCK_FILENAME
+    target = Path(lock_path) if lock_path is not None else DEFAULT_DB_PATH.parent / DEFAULT_LOCK_FILENAME
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o644)
     flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,7 +130,7 @@ def create_rolling_backup(
 
 
 def find_latest_backup(
-    db_path: str | Path = "data/portfolio.db",
+    db_path: str | Path = DEFAULT_DB_PATH,
     *,
     backup_dir: str | Path | None = None,
 ) -> Path | None:
@@ -138,7 +138,7 @@ def find_latest_backup(
     target_dir = (
         Path(backup_dir)
         if backup_dir is not None
-        else (Path(db_path).parent / "backups" if str(db_path) != ":memory:" else Path("data/backups"))
+        else (Path(db_path).parent / "backups" if str(db_path) != ":memory:" else (DEFAULT_DB_PATH.parent / "backups"))
     )
     if not target_dir.exists():
         return None
@@ -157,7 +157,7 @@ def find_latest_backup(
 def trim_log_file(
     log_path: str | Path = "data/cron.log",
     *,
-    max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    max_bytes: int = DEFAULT_CRON_LOG_MAX_BYTES,
 ) -> bool:
     """Trim ``log_path`` if it exceeds ``max_bytes``, retaining the newest tail lines.
 

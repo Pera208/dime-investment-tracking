@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from src.config import DEFAULT_BENCHMARK_TICKER, DEFAULT_DB_PATH
 from src.dime_parser import ParsedTrade
 
 logger = logging.getLogger(__name__)
@@ -277,7 +278,7 @@ def _normalize_trade(trade: TradeRecord | ParsedTrade | Mapping[str, Any]) -> Tr
 class Ledger:
     """SQLite operational source of truth for emails, trades, and holdings."""
 
-    def __init__(self, db_path: str | Path = "data/portfolio.db", *, include_fees_in_cost: bool = True) -> None:
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH, *, include_fees_in_cost: bool = True) -> None:
         self.db_path = str(db_path)
         self.include_fees_in_cost = include_fees_in_cost
 
@@ -326,7 +327,7 @@ class Ledger:
     @classmethod
     def open_dry_run_copy(
         cls,
-        db_path: str | Path = "data/portfolio.db",
+        db_path: str | Path = DEFAULT_DB_PATH,
         *,
         include_fees_in_cost: bool = True,
     ) -> Ledger:
@@ -946,8 +947,9 @@ class Ledger:
         if rate > 0:
             self.set_state("last_usd_thb", f"{float(rate):.6f}")
 
-    def get_voo_base_price(self) -> float | None:
-        raw = self.get_state("voo_base_price")
+    def get_voo_base_price(self, ticker: str = DEFAULT_BENCHMARK_TICKER) -> float | None:
+        key = "voo_base_price" if ticker == DEFAULT_BENCHMARK_TICKER else f"benchmark_base_price:{ticker}"
+        raw = self.get_state(key)
         if raw is None:
             return None
         try:
@@ -956,12 +958,16 @@ class Ledger:
         except ValueError:
             return None
 
-    def set_voo_base_price(self, price: float) -> None:
+    def set_voo_base_price(self, price: float, ticker: str = DEFAULT_BENCHMARK_TICKER) -> None:
         if price > 0:
-            self.set_state("voo_base_price", f"{float(price):.6f}")
+            key = "voo_base_price" if ticker == DEFAULT_BENCHMARK_TICKER else f"benchmark_base_price:{ticker}"
+            self.set_state(key, f"{float(price):.6f}")
 
-    def get_portfolio_base_pl_pct(self) -> float | None:
-        raw = self.get_state("portfolio_base_pl_pct")
+    def get_portfolio_base_pl_pct(self, ticker: str = DEFAULT_BENCHMARK_TICKER) -> float | None:
+        key = "portfolio_base_pl_pct"
+        if ticker != DEFAULT_BENCHMARK_TICKER:
+            key = f"{key}:{ticker}"
+        raw = self.get_state(key)
         if raw is None:
             return None
         try:
@@ -972,10 +978,13 @@ class Ledger:
         except ValueError:
             return None
 
-    def set_portfolio_base_pl_pct(self, pl_pct: float) -> None:
+    def set_portfolio_base_pl_pct(self, pl_pct: float, ticker: str = DEFAULT_BENCHMARK_TICKER) -> None:
         val = float(pl_pct)
         if val == val and val > -1.0:
-            self.set_state("portfolio_base_pl_pct", f"{val:.8f}")
+            key = "portfolio_base_pl_pct"
+            if ticker != DEFAULT_BENCHMARK_TICKER:
+                key = f"{key}:{ticker}"
+            self.set_state(key, f"{val:.8f}")
 
     # ------------------------------------------------------------------
     # Atomic ticker rename

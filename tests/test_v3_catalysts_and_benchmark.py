@@ -15,10 +15,19 @@ import pytest
 from src.config import Config, load_config
 from src.ledger import Ledger
 from src.macro_fetcher import (
+    BEA_SCHEDULE_URL,
+    DEFAULT_MACRO_CALENDAR_PATH,
+    OMB_SCHEDULE_URL,
     BLS_CPI_URL,
+    BLS_NFP_URL,
+    BOT_MPC_URL,
     FED_FOMC_URL,
-    FRED_CPI_RELEASE_DATES_URL,
+    FRED_RELEASE_DATES_URL,
     FRED_CPI_RELEASE_ID,
+    FRED_NFP_RELEASE_ID,
+    FRED_PCE_RELEASE_ID,
+    compute_quadruple_witching,
+    parse_bot_mpc_html,
     fetch_macro_events,
     format_macro_event_datetime,
     parse_bls_cpi_html,
@@ -34,7 +43,6 @@ from src.notion_sync import (
     prop_date,
 )
 from src.sync_catalysts import (
-    DEFAULT_MACRO_CALENDAR_PATH,
     format_catalysts_summary,
     load_macro_catalysts,
     run_sync_catalysts,
@@ -402,11 +410,12 @@ def test_macro_calendar_json_structure_and_window_filtering() -> None:
         assert set(entry.keys()) == {"date", "event", "details", "event_key"}
         date.fromisoformat(entry["date"])  # valid ISO date
 
-    # Window [2026-12-01, 2026-12-31] should include Dec 2026 FOMC (Dec 9) and CPI (Dec 10) only
-    dec_items = load_macro_catalysts(start_date=date(2026, 12, 1), end_date=date(2026, 12, 31))
+    # Window [2026-12-01, 2026-12-31] should include Dec 2026 FOMC (Dec 9) and CPI (Dec 10) from JSON, plus computed Quadruple Witching
+    dec_items = load_macro_catalysts(start_date=date(2026, 12, 1), end_date=date(2026, 12, 31), use_live=False)
     assert [i.event_key for i in dec_items] == [
         "MACRO:FOMC:2026-12-09",
         "MACRO:CPI:2026-12-10",
+        "MACRO:QUAD_WITCH:2026-12-18",
     ]
     assert all(i.event_type == "Macro" and i.holding_page_id is None for i in dec_items)
 
@@ -430,10 +439,11 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
     holdings_pages = [
         # Active Individual Stock -> Earnings + Ex-Div
         _notion_holding_page(page_id="pg-nvda", ticker="NVDA", asset_type="Individual Stock", status="Active"),
-        # Active Bond / Cash ETF -> Ex-Div ONLY (Earnings ignored even if returned)
+        # ETF categories are excluded from calendar queries
         _notion_holding_page(page_id="pg-jaaa", ticker="JAAA", asset_type="Bond / Cash ETF", status="Active"),
-        # Active Equity ETF that raises an exception -> must NOT abort run!
-        _notion_holding_page(page_id="pg-boom", ticker="BOOM", asset_type="Equity ETF", status="Active"),
+        _notion_holding_page(page_id="pg-etf", ticker="VOO", asset_type="Equity ETF", status="Active"),
+        # A failed individual stock query must not abort the sync.
+        _notion_holding_page(page_id="pg-boom", ticker="BOOM", asset_type="Individual Stock", status="Active"),
         # Ineligible rows -> MUST NOT be queried!
         _notion_holding_page(page_id="pg-closed", ticker="AAPL", asset_type="Individual Stock", status="Closed"),
         _notion_holding_page(page_id="pg-mf", ticker="KKP NDQ100-UH-E", asset_type="Mutual Fund", status="Active"),
@@ -504,14 +514,14 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
         )
 
     assert writes == []
-    assert queried_tickers == ["BOOM", "JAAA", "NVDA"]  # sorted active US holdings only
-    assert sleep_delays == [0.5, 0.5]  # polite 0.5s delay between 3 tickers
-    assert dry_res.tickers_checked == 3
+    assert queried_tickers == ["BOOM", "NVDA"]  # sorted active individual stocks only
+    assert sleep_delays == [0.5]
+    assert dry_res.tickers_checked == 2
     assert dry_res.tickers_failed == 1
     assert any("BOOM" in rec.message for rec in caplog.records)
     assert dry_res.earnings_found == 1  # NVDA only (JAAA ETF earnings ignored)
-    assert dry_res.exdiv_found == 2  # JAAA + NVDA
-    assert dry_res.macro_found == 2  # FOMC Dec 9 + CPI Dec 10
+    assert dry_res.exdiv_found == 1  # NVDA only
+    assert dry_res.macro_found == 3  # FOMC, CPI, and Quadruple Witching
     assert dry_res.created_count == 5
 
     # 2. Live run: creates all 5 catalyst rows with exact Notion properties, relations & icons
@@ -540,7 +550,7 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
         if method == "POST" and path == "/v1/pages"
     }
     assert set(by_key.keys()) == {
-        "EXDIV:JAAA:2026-12-01",
+        "MACRO:QUAD_WITCH:2026-12-18",
         "EXDIV:NVDA:2026-12-04",
         "MACRO:FOMC:2026-12-09",
         "MACRO:CPI:2026-12-10",
@@ -554,11 +564,6 @@ def test_sync_catalysts_end_to_end_filtering_error_isolation_and_idempotent_upse
     assert nvda_earn["Ticker"]["relation"] == [{"id": "pg-nvda"}]
     assert "EPS Est: $0.85" in nvda_earn["Details"]["rich_text"][0]["text"]["content"]
     assert "Rev Est: $38.20B" in nvda_earn["Details"]["rich_text"][0]["text"]["content"]
-
-    jaaa_exdiv = by_key["EXDIV:JAAA:2026-12-01"]
-    assert jaaa_exdiv["Event"]["title"][0]["text"]["content"] == "JAAA Ex-Dividend"
-    assert jaaa_exdiv["Type"]["select"]["name"] == "Ex-Dividend"
-    assert jaaa_exdiv["Ticker"]["relation"] == [{"id": "pg-jaaa"}]
 
     fomc = by_key["MACRO:FOMC:2026-12-09"]
     assert fomc["Event"]["title"][0]["text"]["content"] == "FOMC Rate Decision"
@@ -770,7 +775,7 @@ def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
             return httpx.Response(200, json={"id": f"cat-{seq['n']}"})
         raise AssertionError(f"Unexpected: {request.method} {request.url}")
 
-    # 1. Fresh create -> attaches expected icons on all 7 rows (5 stock/ETF + 2 macro)
+    # 1. Fresh create -> attaches expected icons on all six rows (three stock and three macro)
     http = httpx.Client(base_url="https://api.notion.com/v1", transport=httpx.MockTransport(_handler))
     with NotionSyncClient("ntn_test", client=http, sleep_fn=lambda _: None) as notion:
         res = run_sync_catalysts(
@@ -784,7 +789,7 @@ def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
             sleep_fn=lambda _: None,
         )
 
-    assert res.created_count == 7
+    assert res.created_count == 6
     created_icons = {
         body["properties"]["Event Key"]["rich_text"][0]["text"]["content"]: body.get("icon")
         for _m, _p, body in writes
@@ -792,8 +797,9 @@ def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
     assert created_icons["EARNINGS:NVDA:2026-12-18"] == nvda_icon
     assert created_icons["EXDIV:NVDA:2026-12-04"] == nvda_icon
     assert created_icons["EARNINGS:AMD:2026-12-19"] == {"type": "emoji", "emoji": "📈"}
-    assert created_icons["EXDIV:JAAA:2026-12-01"] == jaaa_emoji_icon
-    assert created_icons["EXDIV:VOO:2026-12-02"] == {"type": "emoji", "emoji": "💵"}
+    assert "EXDIV:JAAA:2026-12-01" not in created_icons
+    assert "EXDIV:VOO:2026-12-02" not in created_icons
+    assert created_icons["MACRO:QUAD_WITCH:2026-12-18"] == {"type": "emoji", "emoji": "📊"}
     assert created_icons["MACRO:FOMC:2026-12-09"] == {"type": "emoji", "emoji": "🏛️"}
     assert created_icons["MACRO:CPI:2026-12-10"] == {"type": "emoji", "emoji": "📊"}
 
@@ -840,7 +846,7 @@ def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
             sleep_fn=lambda _: None,
         )
     assert dry_bf.updated_count == 2
-    assert dry_bf.unchanged_count == 5
+    assert dry_bf.unchanged_count == 4
     assert writes == []
 
     # Live backfill -> PATCHes ONLY those 2 pages with icon-only payload (no empty properties dict)
@@ -857,7 +863,7 @@ def test_sync_catalysts_auto_icons_and_backfills_missing_or_changed_icons(
             sleep_fn=lambda _: None,
         )
     assert bf_res.updated_count == 2
-    assert bf_res.unchanged_count == 5
+    assert bf_res.unchanged_count == 4
     assert len(writes) == 2
     patched_icons = [body["icon"] for method, _path, body in writes if method == "PATCH"]
     assert all("properties" not in body for _m, _p, body in writes)
@@ -938,6 +944,17 @@ def test_parse_fed_fomc_and_bls_cpi_html() -> None:
     assert "November 2026" in cpi_by_key["MACRO:CPI:2026-12-10"].details
 
 
+def _empty_new_macro_source(request: httpx.Request) -> httpx.Response:
+    base = str(request.url.copy_with(query=None))
+    if base == FRED_RELEASE_DATES_URL:
+        return httpx.Response(200, json={"release_dates": []})
+    if base.startswith(OMB_SCHEDULE_URL.split("{year}")[0]):
+        return httpx.Response(404)
+    if base in {BOT_MPC_URL, BLS_NFP_URL, BEA_SCHEDULE_URL, f"{BEA_SCHEDULE_URL}/next-year"}:
+        return httpx.Response(200, text="<html></html>")
+    raise AssertionError(f"Unexpected macro request: {base}")
+
+
 def test_fetch_macro_events_live_and_independent_per_source_fallback(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -947,7 +964,7 @@ def test_fetch_macro_events_live_and_independent_per_source_fallback(
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
         if str(request.url) == BLS_CPI_URL:
             return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
-        raise AssertionError(f"Unexpected URL: {request.url}")
+        return _empty_new_macro_source(request)
 
     with httpx.Client(transport=httpx.MockTransport(_both_ok)) as http_ok:
         events = fetch_macro_events(use_live=True, client=http_ok)
@@ -963,7 +980,7 @@ def test_fetch_macro_events_live_and_independent_per_source_fallback(
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
         if str(request.url) == BLS_CPI_URL:
             return httpx.Response(403, text="Forbidden")
-        raise AssertionError(f"Unexpected URL: {request.url}")
+        return _empty_new_macro_source(request)
 
     caplog.clear()
     with (
@@ -984,7 +1001,7 @@ def test_fetch_macro_events_live_and_independent_per_source_fallback(
             return httpx.Response(200, text="<html><body>No meetings</body></html>")
         if str(request.url) == BLS_CPI_URL:
             return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
-        raise AssertionError(f"Unexpected URL: {request.url}")
+        return _empty_new_macro_source(request)
 
     caplog.clear()
     with (
@@ -996,7 +1013,7 @@ def test_fetch_macro_events_live_and_independent_per_source_fallback(
     fed_fb_keys = {e.event_key for e in fed_fb_events}
     assert "MACRO:FOMC:2027-03-17" in fed_fb_keys  # static fallback FOMC
     assert "MACRO:CPI:2026-09-11" in fed_fb_keys  # live BLS preserved
-    assert any("Parsed 0 FOMC dates" in rec.message for rec in caplog.records)
+    assert any("Federal Reserve FOMC calendar returned no recognizable dates" in rec.message for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -1191,14 +1208,17 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
         encoding="utf-8",
     )
 
-    # 1. FRED succeeds -> uses default python-httpx headers (no custom/Chrome UA), merges on top of static_cpi
-    #    (live FRED overrides overlapping key while retaining next-year static Jan 2027 rollover date)
+    # A valid FRED calendar takes precedence over emergency dates.
     def _fred_ok(request: httpx.Request) -> httpx.Response:
         base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        if base == FRED_RELEASE_DATES_URL and request.url.params["release_id"] != str(FRED_CPI_RELEASE_ID):
+            return _empty_new_macro_source(request)
+        if base in {BOT_MPC_URL, BLS_NFP_URL} or base.startswith((BEA_SCHEDULE_URL, OMB_SCHEDULE_URL.split("{year}")[0])):
+            return _empty_new_macro_source(request)
         requested_urls.append(base)
         if base == FED_FOMC_URL:
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
-        if base == FRED_CPI_RELEASE_DATES_URL:
+        if base == FRED_RELEASE_DATES_URL:
             seen_fred_params.update(dict(request.url.params))
             seen_fred_headers.update({k.lower(): v for k, v in request.headers.items()})
             return httpx.Response(
@@ -1220,12 +1240,11 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
             client=http_ok,
         )
 
-    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL]
+    assert requested_urls == [FED_FOMC_URL, FRED_RELEASE_DATES_URL]
     assert seen_fred_params == {
         "release_id": str(FRED_CPI_RELEASE_ID),
         "include_release_dates_with_no_data": "true",
         "sort_order": "desc",
-        "limit": "50",
         "file_type": "json",
         "api_key": secret_key,
     }
@@ -1238,8 +1257,7 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
     assert "November 2026" in by_event_key["MACRO:CPI:2026-12-10"].details
     # New live FRED date included
     assert "MACRO:CPI:2026-12-11" in by_event_key
-    # Next-year static rollover date retained even though FRED hasn't published 2027 yet
-    assert "MACRO:CPI:2027-01-13" in by_event_key
+    assert "MACRO:CPI:2027-01-13" not in by_event_key
 
     # 2. FRED fails (HTTP 400 with api_key in URL) -> falls back to BLS HTML & NEVER leaks api_key in logs
     requested_urls.clear()
@@ -1247,10 +1265,14 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
 
     def _fred_fails_bls_ok(request: httpx.Request) -> httpx.Response:
         base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        if base == FRED_RELEASE_DATES_URL and request.url.params["release_id"] != str(FRED_CPI_RELEASE_ID):
+            return _empty_new_macro_source(request)
+        if base in {BOT_MPC_URL, BLS_NFP_URL} or base.startswith((BEA_SCHEDULE_URL, OMB_SCHEDULE_URL.split("{year}")[0])):
+            return _empty_new_macro_source(request)
         requested_urls.append(base)
         if base == FED_FOMC_URL:
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
-        if base == FRED_CPI_RELEASE_DATES_URL:
+        if base == FRED_RELEASE_DATES_URL:
             return httpx.Response(400, json={"error_message": f"Bad key {secret_key}"})
         if base == BLS_CPI_URL:
             return httpx.Response(200, text=SAMPLE_BLS_CPI_HTML)
@@ -1262,7 +1284,7 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
     ):
         bls_events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_fb_bls)
 
-    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL, BLS_CPI_URL]
+    assert requested_urls == [FED_FOMC_URL, FRED_RELEASE_DATES_URL, BLS_CPI_URL]
     assert "MACRO:CPI:2026-09-11" in {e.event_key for e in bls_events}  # from BLS HTML
     assert len(caplog.records) >= 1
     combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
@@ -1275,10 +1297,14 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
 
     def _fred_and_bls_fail(request: httpx.Request) -> httpx.Response:
         base = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        if base == FRED_RELEASE_DATES_URL and request.url.params["release_id"] != str(FRED_CPI_RELEASE_ID):
+            return _empty_new_macro_source(request)
+        if base in {BOT_MPC_URL, BLS_NFP_URL} or base.startswith((BEA_SCHEDULE_URL, OMB_SCHEDULE_URL.split("{year}")[0])):
+            return _empty_new_macro_source(request)
         requested_urls.append(base)
         if base == FED_FOMC_URL:
             return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
-        if base == FRED_CPI_RELEASE_DATES_URL:
+        if base == FRED_RELEASE_DATES_URL:
             return httpx.Response(500, text="Internal Server Error")
         if base == BLS_CPI_URL:
             return httpx.Response(403, text="Forbidden")
@@ -1290,7 +1316,7 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
     ):
         json_events = fetch_macro_events(use_live=True, fred_api_key=secret_key, client=http_fb_json)
 
-    assert requested_urls == [FED_FOMC_URL, FRED_CPI_RELEASE_DATES_URL, BLS_CPI_URL]
+    assert requested_urls == [FED_FOMC_URL, FRED_RELEASE_DATES_URL, BLS_CPI_URL]
     json_keys = {e.event_key for e in json_events}
     assert "MACRO:CPI:2026-12-10" in json_keys  # from static macro_calendar.json
     assert "MACRO:CPI:2027-01-13" in json_keys  # from static macro_calendar.json
@@ -1341,3 +1367,196 @@ def test_fetch_macro_events_fred_first_fallback_and_never_leaks_api_key(
     assert by_key["MACRO:CPI:2026-12-11"]["icon"] == {"type": "emoji", "emoji": "📊"}
 
 
+
+SAMPLE_BOT_MPC_HTML = """
+<table><tr><td>Layout</td><td>
+  <table>
+    <tr><th>MPC Minutes</th><th>MPC Meeting Number</th><th><span>MPC Decision Date</span></th></tr>
+    <tr><td>Wed. 6 Jan. 2027</td><td>6</td><td>Wed. 23&nbsp;Dec. 2026</td></tr>
+    <tr><td>Wed. 6 Jan. 2027</td><td>6</td><td>Wed. 23&nbsp;Dec. 2026</td></tr>
+    <tr><td>Wed. 17 Mar. 2027</td><td>1</td><td>Wed. 3&nbsp;Mar. 2027</td></tr>
+    <tr><td>Wed. 12 May 2027</td><td>2</td><td>Wed. 31 Apr. 2027</td></tr>
+  </table>
+</td></tr></table>
+<table><tr><td>Other publication</td><td>Wed. 13 Jan. 2027</td></tr></table>
+"""
+
+
+def test_bot_parser_reads_decision_column_across_years() -> None:
+    assert [event.event_key for event in parse_bot_mpc_html(SAMPLE_BOT_MPC_HTML)] == [
+        "MACRO:BOT:2026-12-23", "MACRO:BOT:2027-03-03",
+    ]
+
+
+def test_quadruple_witching_uses_third_fridays_and_inclusive_windows() -> None:
+    across_years = compute_quadruple_witching(date(2027, 12, 17), date(2028, 6, 16))
+    assert [event.event_key for event in across_years] == [
+        "MACRO:QUAD_WITCH:2027-12-17", "MACRO:QUAD_WITCH:2028-03-17", "MACRO:QUAD_WITCH:2028-06-16",
+    ]
+    assert not compute_quadruple_witching(date(2028, 3, 18), date(2028, 6, 15))
+    future = compute_quadruple_witching(date(2100, 1, 1), date(2100, 12, 31))
+    assert [item.event_date.month for item in future] == [3, 6, 9, 12]
+    assert all(item.event_date.weekday() == 4 and 15 <= item.event_date.day <= 21 for item in future)
+
+
+@pytest.mark.parametrize("bot_status", [200, 503])
+def test_fred_nfp_and_pce_use_live_ids_and_dst_even_if_bot_fails(
+    bot_status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from src import macro_fetcher
+
+    fallback_paths = []
+
+    def check_fallback(path):
+        fallback_paths.append(path)
+        # BOT alone is unavailable. A missing/empty emergency file leaves other sources intact.
+        return []
+
+    monkeypatch.setattr(macro_fetcher, "load_static_macro_events", check_fallback)
+    requests = []
+    events_by_release = {
+        FRED_CPI_RELEASE_ID: ["2027-03-10"],
+        FRED_NFP_RELEASE_ID: ["2027-03-05", "2027-03-05", "2027-03-15", "2027-02-30"],
+        FRED_PCE_RELEASE_ID: ["2027-03-31"],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        base = str(request.url.copy_with(query=None))
+        if base == BOT_MPC_URL:
+            return httpx.Response(bot_status, text="<table><tr><td>New layout</td></tr></table>")
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        assert base == FRED_RELEASE_DATES_URL
+        release_id = int(request.url.params["release_id"])
+        assert request.url.params["include_release_dates_with_no_data"] == "true"
+        assert request.url.params["api_key"] == "fake-fred-key"
+        requests.append(release_id)
+        return httpx.Response(200, json={"release_dates": [
+            {"release_id": release_id, "date": day} for day in events_by_release[release_id]
+        ] + [{"release_id": 999, "date": "2027-03-20"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        items = load_macro_catalysts(
+            start_date=date(2027, 3, 1), end_date=date(2027, 3, 31),
+            http_client=http, fred_api_key="fake-fred-key",
+        )
+
+    assert requests == [FRED_CPI_RELEASE_ID, FRED_NFP_RELEASE_ID, FRED_PCE_RELEASE_ID]
+    assert len(fallback_paths) == 1
+    by_key = {item.event_key: item for item in items}
+    assert by_key["MACRO:NFP:2027-03-05"].event_date == "2027-03-05T08:30:00-05:00"
+    assert by_key["MACRO:NFP:2027-03-15"].event_date == "2027-03-15T08:30:00-04:00"
+    assert by_key["MACRO:PCE:2027-03-31"].event_date == "2027-03-31T08:30:00-04:00"
+    assert by_key["MACRO:PCE:2027-03-31"].icon == {"type": "emoji", "emoji": "📊"}
+    assert by_key["MACRO:QUAD_WITCH:2027-03-19"].event_date == "2027-03-19"
+    assert not any(key.startswith("MACRO:BOT:") or key.endswith("2027-03-20") for key in by_key)
+    assert any("Bank of Thailand MPC calendar" in record.message for record in caplog.records)
+
+
+def test_live_agencies_cover_fred_year_end_gap_without_static_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import macro_fetcher
+
+    def unexpected_static(*_args):
+        pytest.fail("Complete live coverage must not read the emergency JSON")
+
+    monkeypatch.setattr(macro_fetcher, "load_static_macro_events", unexpected_static)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        base = str(request.url.copy_with(query=None))
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if base == BOT_MPC_URL:
+            return httpx.Response(200, text=SAMPLE_BOT_MPC_HTML)
+        if base == FRED_RELEASE_DATES_URL:
+            release = int(request.url.params["release_id"])
+            dec_day = {10: "10", 50: "04", 54: "23"}[release]
+            return httpx.Response(200, json={"release_dates": [{"date": f"2026-12-{dec_day}", "release_id": release}]})
+        if base == BLS_CPI_URL:
+            return httpx.Response(200, text="""<table>
+                <tr><td>November 2026</td><td>Dec. 11, 2026</td></tr>
+                <tr><td>December 2026</td><td>Jan. 14, 2027</td></tr>
+                <tr><td>January 2027</td><td>Feb. 11, 2027</td></tr></table>""")
+        if base == BLS_NFP_URL:
+            return httpx.Response(200, text="""<table>
+                <tr><td>December 2026</td><td>Jan. 08, 2027</td></tr>
+                <tr><td>January 2027</td><td>Feb. 05, 2027</td></tr></table>""")
+        if base == BEA_SCHEDULE_URL:
+            return httpx.Response(200, text="""<table><tr><th>Year 2026</th></tr>
+                <tr><td>December 23 8:30 AM</td><td>Personal Income and Outlays, November 2026</td></tr></table>""")
+        if base == f"{BEA_SCHEDULE_URL}/next-year":
+            return httpx.Response(200, text="""<table><tr><th>Year 2027</th></tr>
+                <tr><td>January 28 8:30 AM</td><td>Personal Income and Outlays, December 2026</td></tr>
+                <tr><td>February 25 8:30 AM</td><td>Personal Income and Outlays, January 2027</td></tr></table>""")
+        raise AssertionError(base)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        items = load_macro_catalysts(
+            start_date=date(2026, 12, 7), end_date=date(2027, 2, 5),
+            http_client=http, fred_api_key="fake-fred-key",
+        )
+    by_key = {item.event_key: item for item in items}
+    assert "MACRO:CPI:2026-12-10" in by_key
+    assert "MACRO:CPI:2026-12-11" not in by_key  # FRED already supplied December.
+    assert "MACRO:CPI:2027-01-13" not in by_key  # The bundled date differs from live BLS.
+    assert by_key["MACRO:CPI:2027-01-14"].event_date == "2027-01-14T08:30:00-05:00"
+    assert by_key["MACRO:NFP:2027-02-05"].event_date == "2027-02-05T08:30:00-05:00"
+    assert by_key["MACRO:PCE:2027-01-28"].event_date == "2027-01-28T08:30:00-05:00"
+    assert by_key["MACRO:BOT:2026-12-23"].event_date == "2026-12-23"
+    assert by_key["MACRO:BOT:2026-12-23"].icon == {"type": "emoji", "emoji": "🏛️"}
+
+
+def test_omb_live_pdf_fallback_reads_missing_labor_months(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import macro_fetcher
+
+    class FakePDF:
+        def __enter__(self):
+            self.pages = [self]
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def extract_tables(self):
+            return [[
+                ["DEPT", "AGENCY/INDICATORS", "JAN", "FEB", "MAR", "APR", "MAY",
+                 "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"],
+                [None, "The Employment Situation\n(Data are for previous month)",
+                 "I 8 l", "5", "", "", "", "", "", "", "", "", "", ""],
+                [None, "Consumer Price Index\n(Data are for previous month)",
+                 "13 j", "11", "", "", "", "", "", "", "", "", "", ""],
+            ]]
+
+    def open_pdf(stream):
+        assert stream.read() == b"PDF from OMB"
+        return FakePDF()
+
+    monkeypatch.setattr(macro_fetcher.pdfplumber, "open", open_pdf)
+    requested_omb = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        base = str(request.url.copy_with(query=None))
+        if base == FED_FOMC_URL:
+            return httpx.Response(200, text=SAMPLE_FED_FOMC_HTML)
+        if base == BOT_MPC_URL:
+            return httpx.Response(200, text=SAMPLE_BOT_MPC_HTML)
+        if base == FRED_RELEASE_DATES_URL:
+            release_id = int(request.url.params["release_id"])
+            day = "2027-02-25" if release_id == FRED_PCE_RELEASE_ID else "2026-12-10"
+            return httpx.Response(200, json={"release_dates": [{"release_id": release_id, "date": day}]})
+        if base in {BLS_CPI_URL, BLS_NFP_URL}:
+            return httpx.Response(403)
+        assert base == OMB_SCHEDULE_URL.format(year=2027)
+        requested_omb.append(base)
+        return httpx.Response(200, content=b"PDF from OMB")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        items = load_macro_catalysts(
+            start_date=date(2027, 1, 1), end_date=date(2027, 2, 5),
+            http_client=http, fred_api_key="fake-fred-key",
+        )
+    assert requested_omb == [OMB_SCHEDULE_URL.format(year=2027)]
+    keys = {item.event_key for item in items}
+    assert {"MACRO:NFP:2027-01-08", "MACRO:NFP:2027-02-05", "MACRO:CPI:2027-01-13"} <= keys
+    assert "MACRO:CPI:2027-02-11" not in keys

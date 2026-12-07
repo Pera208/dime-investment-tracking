@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Sequence
 
-from src.config import Config, load_config
+from src.config import DEFAULT_BENCHMARK_TICKER, Config, load_config
 from src.ledger import Ledger
 from src.market_data import MarketSnapshot, fetch_market_data
 from src.notion_sync import (
+    DEFAULT_ROUNDING_DECIMALS,
     NotionSyncClient,
     build_history_snapshot_properties,
     diff_notion_properties,
@@ -27,9 +28,6 @@ from src.sync_prices import (
 )
 
 logger = logging.getLogger(__name__)
-
-BENCHMARK_TICKER = "VOO"
-
 
 @dataclass(frozen=True)
 class HistorySyncResult:
@@ -52,6 +50,7 @@ class HistorySyncResult:
     portfolio_base_pl_pct: float | None = None
     portfolio_return_pct: float | None = None
     alpha_vs_voo_pct: float | None = None
+    benchmark_ticker: str = DEFAULT_BENCHMARK_TICKER
 
 
 def _resolve_snapshot_date(raw_date: str | date | None) -> str:
@@ -93,8 +92,8 @@ def run_sync_history(
             include_fees_in_cost=config.include_fees_in_cost,
         ) as ro_ledger:
             cached_fx = ro_ledger.get_cached_usd_thb()
-            stored_voo_base_price = ro_ledger.get_voo_base_price()
-            stored_portfolio_base_pl_pct = ro_ledger.get_portfolio_base_pl_pct()
+            stored_voo_base_price = ro_ledger.get_voo_base_price(config.benchmark_ticker)
+            stored_portfolio_base_pl_pct = ro_ledger.get_portfolio_base_pl_pct(config.benchmark_ticker)
 
     with lock_ctx:
         notion_ctx = (
@@ -118,8 +117,10 @@ def run_sync_history(
             snapshot = fetch_snapshot_for_pages(
                 fetch_fn,
                 eligible_pages,
-                extra_tickers=(BENCHMARK_TICKER,),
+                extra_tickers=(config.benchmark_ticker,),
                 fallback_usd_thb=cached_fx,
+                gold_ticker=config.yahoo_gold_ticker,
+                fx_ticker=config.yahoo_usd_thb_ticker,
             )
 
             total_value_usd = 0.0
@@ -163,7 +164,7 @@ def run_sync_history(
             pl_usd = total_value_usd - total_cost_usd
             pl_pct = (pl_usd / total_cost_usd) if total_cost_usd > 0 else 0.0
 
-            voo_quote = snapshot.quotes.get(BENCHMARK_TICKER)
+            voo_quote = snapshot.quotes.get(config.benchmark_ticker)
             voo_price: float | None = (
                 voo_quote.price_usd if (voo_quote is not None and voo_quote.price_usd > 0) else None
             )
@@ -178,7 +179,7 @@ def run_sync_history(
                 portfolio_base_pl_pct is None
             ):
                 earliest_voo, earliest_pl_pct = notion.find_earliest_history_baseline(
-                    config.notion_history_db_id
+                    config.notion_history_db_id, benchmark_ticker=config.benchmark_ticker,
                 )
 
             if voo_base_price is None and voo_price is not None:
@@ -219,6 +220,7 @@ def run_sync_history(
                 voo_price=voo_price,
                 voo_return_pct=voo_return_pct,
                 alpha_vs_voo_pct=alpha_vs_voo_pct,
+                benchmark_ticker=config.benchmark_ticker,
             )
 
             existing_page = notion.find_history_snapshot_page(
@@ -236,9 +238,17 @@ def run_sync_history(
                     page_id = str(created["id"])
             else:
                 page_id = str(existing_page["id"])
+                benchmark = config.benchmark_ticker
                 patch_props = diff_notion_properties(
                     existing_page.get("properties") or {},
                     desired_props,
+                    rounding={
+                        **DEFAULT_ROUNDING_DECIMALS,
+                        f"{benchmark} Price": 2,
+                        f"{benchmark} Return %": 6,
+                        f"Alpha vs {benchmark} %": 6,
+                        f"Portfolio Return vs {benchmark} %": 6,
+                    },
                 )
                 if not patch_props:
                     action = "UNCHANGED"
@@ -257,10 +267,10 @@ def run_sync_history(
                     include_fees_in_cost=config.include_fees_in_cost,
                 ) as rw_ledger:
                     if voo_base_needs_persist and voo_base_price is not None:
-                        rw_ledger.set_voo_base_price(voo_base_price)
+                        rw_ledger.set_voo_base_price(voo_base_price, config.benchmark_ticker)
                     if portfolio_base_needs_persist and portfolio_base_pl_pct is not None:
-                        rw_ledger.set_portfolio_base_pl_pct(portfolio_base_pl_pct)
-            trim_log_file(config.db_path.parent / "cron.log")
+                        rw_ledger.set_portfolio_base_pl_pct(portfolio_base_pl_pct, config.benchmark_ticker)
+            trim_log_file(config.db_path.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return HistorySyncResult(
         dry_run=dry_run,
@@ -280,6 +290,7 @@ def run_sync_history(
         portfolio_base_pl_pct=portfolio_base_pl_pct,
         portfolio_return_pct=portfolio_return_pct,
         alpha_vs_voo_pct=alpha_vs_voo_pct,
+        benchmark_ticker=config.benchmark_ticker,
     )
 
 
@@ -301,12 +312,12 @@ def format_history_summary(result: HistorySyncResult) -> str:
     if result.voo_price is not None and result.voo_return_pct is not None:
         base_str = f" (base ${result.voo_base_price:,.2f})" if result.voo_base_price else ""
         bench_parts = [
-            f"VOO: ${result.voo_price:,.2f}{base_str} ({result.voo_return_pct * 100:+.2f}%)"
+            f"{result.benchmark_ticker}: ${result.voo_price:,.2f}{base_str} ({result.voo_return_pct * 100:+.2f}%)"
         ]
         if result.portfolio_return_pct is not None:
             bench_parts.append(f"Portfolio Return: {result.portfolio_return_pct * 100:+.2f}%")
         if result.alpha_vs_voo_pct is not None:
-            bench_parts.append(f"Alpha vs VOO: {result.alpha_vs_voo_pct * 100:+.2f}%")
+            bench_parts.append(f"Alpha vs {result.benchmark_ticker}: {result.alpha_vs_voo_pct * 100:+.2f}%")
         lines.append(" | ".join(bench_parts))
     return "\n".join(lines)
 

@@ -197,7 +197,7 @@ def run_sync_splits(
 
     with lock_ctx:
         if not dry_run:
-            create_rolling_backup(target_db)
+            create_rolling_backup(target_db, keep_days=config.backup_keep_days)
 
         if dry_run:
             ledger_ctx = Ledger.open_dry_run_copy(
@@ -265,7 +265,7 @@ def run_sync_splits(
                 logger.warning("Post-split live price + KPI refresh failed: %s", exc)
 
         if not dry_run and str(target_db) != ":memory:":
-            trim_log_file(target_db.parent / "cron.log")
+            trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return result
 

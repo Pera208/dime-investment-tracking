@@ -202,7 +202,7 @@ _NON_TICKER_WORDS = frozenset(
 )
 
 _STATEMENT_FX_RE = re.compile(
-    r"(?:USD\s*/\s*THB\s*[:=]?\s*|1\s*USD\s*=\s*|Exchange\s+Rate[^0-9]{0,20})([0-9]{2}\.[0-9]+)",
+    r"(?:USD\s*/\s*THB\s*[:=]?\s*|1\s*USD\s*=\s*|Exchange\s+Rate[^\d]{0,20})(\d+(?:,\d{3})*\.\d+)",
     re.IGNORECASE,
 )
 _CASH_BALANCE_LABEL_RE = re.compile(
@@ -246,14 +246,16 @@ _TH_MONTH_MAP: dict[str, int] = {
     "ธ.ค.": 12, "ธันวาคม": 12,
 }
 _EN_MONTH_YEAR_RE = re.compile(
-    r"\b(" + "|".join(_EN_MONTH_MAP.keys()) + r")\.?\s+(20\d{2}|25\d{2})\b",
+    r"\b(" + "|".join(_EN_MONTH_MAP.keys()) + r")\.?\s+(\d{4})\b",
     re.IGNORECASE,
 )
 _TH_MONTH_YEAR_RE = re.compile(
-    r"(" + "|".join(re.escape(k) for k in _TH_MONTH_MAP.keys()) + r")\s*(20\d{2}|25\d{2})",
+    r"(" + "|".join(re.escape(k) for k in _TH_MONTH_MAP.keys()) + r")\s*(\d{4})(?!\d)",
 )
-_ISO_YEAR_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])(?:-\d{2})?\b")
-_DMY_DATE_RE = re.compile(r"\b(\d{2})/(0[1-9]|1[0-2])/(20\d{2})\b")
+_ISO_YEAR_MONTH_RE = re.compile(r"\b(\d{4})-(0[1-9]|1[0-2])(?:-\d{2})?\b")
+_DMY_DATE_RE = re.compile(r"\b(\d{2})/(0[1-9]|1[0-2])/(\d{4})\b")
+_BUDDHIST_ERA_OFFSET = 543
+_UNTAGGED_BUDDHIST_YEAR_START = 2400
 
 
 @dataclass(frozen=True)
@@ -347,16 +349,16 @@ def extract_statement_month(text: str) -> str | None:
     if m_en:
         month = _EN_MONTH_MAP[m_en.group(1).lower()]
         year = int(m_en.group(2))
-        if year >= 2400:
-            year -= 543
+        if year >= _UNTAGGED_BUDDHIST_YEAR_START:
+            year -= _BUDDHIST_ERA_OFFSET
         return f"{year:04d}-{month:02d}"
 
     m_th = _TH_MONTH_YEAR_RE.search(text)
     if m_th:
         month = _TH_MONTH_MAP[m_th.group(1)]
         year = int(m_th.group(2))
-        if year >= 2400:
-            year -= 543
+        if year >= _UNTAGGED_BUDDHIST_YEAR_START:
+            year -= _BUDDHIST_ERA_OFFSET
         return f"{year:04d}-{month:02d}"
 
     m_iso = _ISO_YEAR_MONTH_RE.search(text)
@@ -776,7 +778,7 @@ def parse_monthly_statement_pages(pages: Sequence[str]) -> ParsedMonthlyStatemen
     full_text = "\n".join(cleaned_pages)
 
     fx_match = _STATEMENT_FX_RE.search(full_text)
-    statement_usd_thb = float(fx_match.group(1)) if fx_match else None
+    statement_usd_thb = _parse_number(fx_match.group(1)) if fx_match else None
     statement_month = extract_statement_month(cleaned_pages[0] if cleaned_pages else full_text)
     if statement_month is None:
         statement_month = extract_statement_month(full_text)

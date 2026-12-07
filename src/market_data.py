@@ -6,21 +6,21 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, time as dt_time, timezone
+from datetime import date, datetime, time, timezone
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
+from pandas_market_calendars import get_calendar
+
+from src.config import DEFAULT_YAHOO_USD_THB_TICKER
 
 logger = logging.getLogger(__name__)
 
 NY_TZ = ZoneInfo("America/New_York")
-BMO_CUTOFF_ET = dt_time(9, 30)
-AMC_CUTOFF_ET = dt_time(16, 0)
-
-FX_TICKER = "USDTHB=X"
-GOLD_TICKER = "GC=F"
+_NYSE = get_calendar("NYSE")
 _SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 
 
@@ -352,14 +352,27 @@ def _coerce_calendar_datetime_et(raw: Any) -> datetime | None:
     return dt_val.astimezone(NY_TZ)
 
 
-def _classify_et_earnings_timing(et_dt: datetime) -> str | None:
-    """Classify a confirmed non-midnight ET earnings timestamp as BMO (<09:30) or AMC (>=16:00)."""
-    t = et_dt.time()
-    if t.hour == 0 and t.minute == 0 and t.second == 0:
+@lru_cache
+def nyse_session(session_date: date) -> tuple[datetime, datetime] | None:
+    """Return the NYSE regular session, including holiday and early-close rules."""
+    schedule = _NYSE.schedule(start_date=session_date, end_date=session_date)
+    if schedule.empty:
         return None
-    if t < BMO_CUTOFF_ET:
+    session = schedule.iloc[0]
+    return session["market_open"].to_pydatetime(), session["market_close"].to_pydatetime()
+
+
+def _classify_et_earnings_timing(et_dt: datetime) -> str | None:
+    """Classify a confirmed non-midnight ET timestamp against its NYSE session."""
+    if et_dt.time() == time.min:
+        return None
+    session = nyse_session(et_dt.date())
+    if session is None:
+        return None
+    opens_at, closes_at = session
+    if et_dt < opens_at:
         return "BMO"
-    if t >= AMC_CUTOFF_ET:
+    if et_dt >= closes_at:
         return "AMC"
     return None
 
@@ -519,6 +532,7 @@ def fetch_market_data(
     period: str = "5d",
     downloader: Callable[..., Any] | None = None,
     fallback_usd_thb: float | None = None,
+    fx_ticker: str = DEFAULT_YAHOO_USD_THB_TICKER,
 ) -> MarketSnapshot:
     """Batch-fetch latest prices, previous close (for Daily %), Gold (GC=F), and USDTHB=X via yfinance.
 
@@ -543,7 +557,7 @@ def fetch_market_data(
     notion_to_yahoo = {
         t: overrides.get(t) or to_yahoo_ticker(t) for t in unique_notion_tickers
     }
-    yahoo_symbols = list(dict.fromkeys([*notion_to_yahoo.values(), FX_TICKER]))
+    yahoo_symbols = list(dict.fromkeys([*notion_to_yahoo.values(), fx_ticker]))
 
     download_fn = downloader or yf.download
     df = download_fn(
@@ -558,20 +572,20 @@ def fetch_market_data(
 
     single_symbol = len(yahoo_symbols) == 1
 
-    fx_closes = _extract_valid_closes(df, FX_TICKER, single_symbol=single_symbol)
+    fx_closes = _extract_valid_closes(df, fx_ticker, single_symbol=single_symbol)
     used_fallback_fx = False
     if fx_closes:
         usd_thb = fx_closes[-1]
     elif fallback_usd_thb is not None and fallback_usd_thb > 0:
         logger.warning(
             "Yahoo Finance failed to return live FX rate for %s; falling back to cached USD/THB %.4f.",
-            FX_TICKER,
+            fx_ticker,
             fallback_usd_thb,
         )
         usd_thb = float(fallback_usd_thb)
         used_fallback_fx = True
     else:
-        raise MarketDataError(f"Failed to retrieve live FX rate for {FX_TICKER}.")
+        raise MarketDataError(f"Failed to retrieve live FX rate for {fx_ticker}.")
 
     quotes: dict[str, Quote] = {}
     missing: list[str] = []

@@ -34,18 +34,18 @@ Never commit `.env` or `data/`. Keep both in `.gitignore`.
 
 ```env
 NOTION_TOKEN=ntn_...
-NOTION_HOLDINGS_DB_ID=40c06c84a47e8025b1d9f0f125f26f45
-NOTION_TRADES_DB_ID=40c06c84a47e8031b5fcdccb03b927d6
-NOTION_HISTORY_DB_ID=42606c84a47e810fb9bce9d07083e7de
-NOTION_KPI_DB_ID=42606c84a47e8139abd6d205ca865f3e
-NOTION_CATALYSTS_DB_ID=42706c84a47e8138b188df261bd7273b
+NOTION_HOLDINGS_DB_ID=
+NOTION_TRADES_DB_ID=
+NOTION_HISTORY_DB_ID=
+NOTION_KPI_DB_ID=
+NOTION_CATALYSTS_DB_ID=
 
 GMAIL_ADDRESS=your_email@gmail.com
 GMAIL_APP_PASSWORD=xxxx_xxxx_xxxx_xxxx
 DIME_PDF_PASSWORD=                  # Optional: only used if PDF is encrypted
 INCLUDE_FEES_IN_COST=true           # true = Total Amount ($147.05), false = Gross Amount ($146.81)
 IGNORED_TICKERS=                    # Optional: comma-separated tickers to skip in sync_monthly.py (e.g., KKP US500-UH-E)
-FRED_API_KEY=                       # Optional: FRED API key for live US CPI release dates (priority before BLS HTML & static JSON)
+FRED_API_KEY=                       # Optional: FRED API key for CPI, NFP and PCE dates
 ```
 
 ---
@@ -243,21 +243,23 @@ Update the 4 existing rows matched by `Order` (`1..4`):
 - `Order = 4`: `Metric = "Sync Status"`, `Value = "Live · 16:45 ICT"`, `Detail = "Today +$24.10 (+0.26%)"`
 
 ### `Dime Catalysts` (`NOTION_CATALYSTS_DB_ID` — optional)
-Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli sync-catalysts [--dry-run] [--days-ahead 60]`):
-- `Event` (title) — e.g., `NVDA Earnings`, `JAAA Ex-Dividend`, `FOMC Rate Decision`
-- `Date` (date) — ISO `YYYY-MM-DD`
+Idempotently upserted by `Event Key` via `python -m src.cli sync-catalysts [--dry-run] [--days-ahead 60]`.
+- `Event` (title) — e.g., `NVDA Earnings`, `MA Ex-Dividend`, `FOMC Rate Decision`
+- `Date` (date) — ISO date or a timezone-aware US macro release timestamp.
 - `Type` (select) — `Earnings`, `Ex-Dividend`, `Macro`
-- `Ticker` (relation → `Dime Investment` — set for stock/ETF events, omitted for Macro)
+- `Ticker` (relation → `Dime Investment` — set for individual stock events, omitted for Macro)
 - `Details` (rich_text) — EPS/revenue estimates (prefixed with `BMO` / `AMC` when confirmed), dividend pay date, or macro release note
-- `Event Key` (rich_text) — deterministic key (e.g., `EARNINGS:NVDA:2027-02-26`, `EXDIV:JAAA:2026-12-01`, `MACRO:FOMC:2026-12-09`)
-- **Icons & Release Times (v3.1):** Stock/ETF catalysts inherit normalized `external`/`emoji` icons from `Dime Investment` (ignoring expiring Notion `file` S3 icons; falling back to `📈` Earnings / `💵` Ex-Dividend), Macro events use `🏛️` (FOMC) / `📊` (CPI), and existing rows with missing or changed icons are backfilled automatically. Macro events fetch live from official Federal Reserve (`fomccalendars.htm`) and US CPI via FRED API (`release_id=10`, when optional `FRED_API_KEY` is configured) → BLS (`cpi.htm`) → `src/macro_calendar.json` via `src/macro_fetcher.py` (never logging `api_key`) and store timezone-aware ET release timestamps (`14:00` ET FOMC, `08:30` ET CPI; diff-normalized to UTC instants so Notion offset/Z formatting never thrashes).
+- `Event Key` (rich_text) — deterministic key (e.g., `EARNINGS:NVDA:2027-02-26`, `EXDIV:MA:2027-01-08`, `MACRO:FOMC:2026-12-09`)
+- Individual stock events inherit normalized external or emoji holding icons, with 📈 and 💵 fallbacks. FOMC and BOT use 🏛️. CPI, NFP, PCE, and Quadruple Witching use 📊.
+- FOMC comes from the Federal Reserve. CPI, NFP, and PCE use FRED release IDs 10, 50, and 54, respectively. BLS and the OMB federal indicator schedule can supply unpublished CPI and NFP months. BEA can supply unpublished PCE months. The bundled JSON is an emergency schedule.
+- US releases use New York time, at 14:00 for FOMC and 08:30 for CPI, NFP, and PCE. BOT uses the decision date from the official MPC schedule. Quadruple Witching uses the third Friday of each quarter-end month. The default horizon is 60 days.
 
 ---
 
 ## 7. Engineering & API Constraints
 
 - **Rate Limiting:** Notion API limit is ~3 req/s. Sleep `0.35s` between write requests, implement exponential backoff on HTTP `429`, and diff rounded values before patching so unchanged rows are skipped.
-- **NY Market-Hours Guard & Silent-Failure Visibility:** `sync_prices.py` uses `zoneinfo.ZoneInfo("America/New_York")` and skips cleanly outside Mon–Fri `09:30–16:30 ET` unless `--force` is passed. It caches the last known live `USD/THB` rate in SQLite `app_state` (`last_usd_thb`) and falls back to it with a `WARNING` if `USDTHB=X` transiently fails. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed, `--force` is set, or a warning/error occurred — appending ` · ⚠️ Check cron.log` in `Detail` whenever fallback FX or a sync error happens. Live `sync_prices.py` runs also write an atomic `data/summary.json` snapshot.
+- **NY Market-Hours Guard & Silent-Failure Visibility:** `sync_prices.py` uses the NYSE session calendar for regular sessions, holidays, and early closes, plus a configurable 30-minute post-close refresh window. `--force` bypasses the guard. It caches the last known live `USD/THB` rate in SQLite `app_state` (`last_usd_thb`) and falls back to it with a `WARNING` if `USDTHB=X` transiently fails. KPI Card #4 (`Sync Status`) is only updated when at least one holding changed, `--force` is set, or a warning/error occurred — appending ` · ⚠️ Check cron.log` in `Detail` whenever fallback FX or a sync error happens. Live `sync_prices.py` runs also write an atomic `data/summary.json` snapshot.
 - **Auto Post-Trade/Split Price Refresh:** Live `sync_trades.py --sync-notion` and `sync_splits.py` runs automatically invoke `run_sync_prices(..., force=True)` whenever `>= 1` trade or split was synced to Notion (skipped in `--dry-run`).
 - **OCI Operational Safety (`src/ops.py` & `src/cli.py`):** All live sync/mutation commands acquire an `fcntl.flock` lock (`data/.sync.lock`), take rolling 14-day SQLite backups (`data/backups/portfolio-YYYY-MM-DD.db`, auto-pruned) before live writes, and keep `data/cron.log` trimmed under 2 MB. `python -m src.cli` provides unified commands: `health`, `status`, `add-split TICKER YYYY-MM-DD RATIO`, `rename-ticker OLD NEW`, plus `sync-trades`, `sync-prices`, `sync-splits`, `sync-history`, `sync-monthly`, `sync-catalysts`, and `backfill`.
 - **Ticker Mapping:** Dime! uses `BRK.B`; Yahoo Finance uses `BRK-B`. Always normalize `.` → `-` when calling `yfinance`, while keeping the Notion `Ticker` as `BRK.B`. `Asset Type == "Gold"` rows map to `GC=F` in the single `yf.download` batch.
@@ -365,7 +367,7 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
 - **Verification:** Added comprehensive 100% local & mocked `pytest` tests across `tests/test_parser.py`, `tests/test_ledger.py`, `tests/test_market_and_notion.py`, `tests/test_monthly_sync.py`, and new `tests/test_ops_and_cli.py` (all 64 tests passing locally with zero live credentials).
 
 ### 2026-11-28 — v3.0 Catalysts Calendar + VOO Benchmark
-- **Config (`src/config.py`, `.env.example`):** Added optional `NOTION_CATALYSTS_DB_ID` (`Config.notion_catalysts_db_id`, default `""`, `.env.example` value `42706c84a47e8138b188df261bd7273b`).
+- **Config (`src/config.py`, `.env.example`):** Added optional `NOTION_CATALYSTS_DB_ID` (`Config.notion_catalysts_db_id`, default `""`. The template initially contained an example database ID).
 - **VOO Benchmark & Alpha in Daily History (`src/sync_history.py`, `src/sync_prices.py`, `src/notion_sync.py`, `src/ledger.py`):**
   - `sync_history.py` always ensures `VOO` is included in its market data fetch via `extra_tickers=("VOO",)`.
   - Persists baseline `voo_base_price` and `portfolio_base_pl_pct` in SQLite `app_state` on the first live run (checking earliest Notion `Dime Portfolio History` baseline first if already present, otherwise adopting current `VOO` price and current `P/L %`), computes `voo_return_pct = (voo_price - voo_base_price) / voo_base_price`, `portfolio_return_pct = (1 + current_pl_pct) / (1 + portfolio_base_pl_pct) - 1`, and `alpha_vs_voo_pct = portfolio_return_pct - voo_return_pct`, and writes `Portfolio Return %` (6 decimals), `VOO Price` (2 decimals), `VOO Return %` (6 decimals), and `Alpha vs VOO %` (6 decimals) in `build_history_snapshot_properties()`.
@@ -394,3 +396,9 @@ Idempotently upserted by `Event Key` via `sync_catalysts.py` (`python -m src.cli
   - Updated `fetch_macro_events(..., fred_api_key=...)` CPI priority order to: FRED API (if `fred_api_key` configured) → BLS HTML (`BLS_CPI_URL`) → `src/macro_calendar.json`, redacting `api_key=...` and the raw key value from any logged warning/exception.
   - Wired `config.fred_api_key` through `sync_catalysts.py` and silenced `httpx`/`httpcore` loggers to `WARNING` in `sync_catalysts.main()` so query strings with `api_key` never leak to `cron.log`.
 - **Verification:** Added local mocked unit tests in `tests/test_v3_catalysts_and_benchmark.py` covering `FRED_API_KEY` config loading, `parse_fred_cpi_json()` (including Jan → Dec rollover), FRED-first CPI fetch, fallback to BLS and static JSON on FRED errors, and verifying the API key never appears in warning logs.
+
+### 2026-12-07 — Hardcode audit and expanded macro catalysts
+- Audited every tracked file under `src/`. Moved deployment-specific mail, ticker, backup, log, and sync settings into `config.py` and documented them in `.env.example`. Existing configuration defaults and VOO baselines carry forward. See [the line-by-line audit](HARDCODE_AUDIT.md).
+- Added FRED NFP and PCE, BOT MPC decision dates, and calendar-derived Quadruple Witching. BLS returned HTTP 403 during live verification, and the OMB federal indicator calendar supplied the missing CPI and NFP releases. ETF rows are excluded from catalyst collection.
+- Replaced fixed NY pricing and earnings timing cutoffs with NYSE sessions from `pandas-market-calendars`. The live 60-day catalyst dry-run detected 25 rows across 17 stocks, including 10 macro events, and previewed 6 creates, 3 updates, and 16 unchanged rows.
+- **Verification:** All 90 offline tests passed. The read-only catalyst preview used the existing Notion event keys and live calendars.

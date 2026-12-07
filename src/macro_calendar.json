@@ -132,10 +132,10 @@
     "event_key": "MACRO:FOMC:2027-01-27"
   },
   {
-    "date": "2027-02-10",
+    "date": "2027-02-11",
     "event": "US CPI Release (Jan 2027)",
     "details": "BLS Consumer Price Index for January 2027 (08:30 ET)",
-    "event_key": "MACRO:CPI:2027-02-10"
+    "event_key": "MACRO:CPI:2027-02-11"
   },
   {
     "date": "2027-03-10",
@@ -180,10 +180,10 @@
     "event_key": "MACRO:CPI:2027-06-10"
   },
   {
-    "date": "2027-07-13",
+    "date": "2027-07-14",
     "event": "US CPI Release (Jun 2027)",
     "details": "BLS Consumer Price Index for June 2027 (08:30 ET)",
-    "event_key": "MACRO:CPI:2027-07-13"
+    "event_key": "MACRO:CPI:2027-07-14"
   },
   {
     "date": "2027-07-28",
@@ -210,10 +210,10 @@
     "event_key": "MACRO:FOMC:2027-09-15"
   },
   {
-    "date": "2027-10-13",
+    "date": "2027-10-14",
     "event": "US CPI Release (Sep 2027)",
     "details": "BLS Consumer Price Index for September 2027 (08:30 ET)",
-    "event_key": "MACRO:CPI:2027-10-13"
+    "event_key": "MACRO:CPI:2027-10-14"
   },
   {
     "date": "2027-10-27",
@@ -228,10 +228,10 @@
     "event_key": "MACRO:CPI:2027-11-10"
   },
   {
-    "date": "2027-12-08",
+    "date": "2027-11-17",
     "event": "FOMC Rate Decision",
-    "details": "Federal Reserve FOMC policy statement, SEP/Dot Plot & press conference (14:00 ET)",
-    "event_key": "MACRO:FOMC:2027-12-08"
+    "details": "Federal Reserve FOMC policy statement & press conference (14:00 ET)",
+    "event_key": "MACRO:FOMC:2027-11-17"
   },
   {
     "date": "2027-12-10",

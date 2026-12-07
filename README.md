@@ -5,7 +5,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![SQLite](https://img.shields.io/badge/ledger-SQLite-003B57?logo=sqlite&logoColor=white)
 ![Notion](https://img.shields.io/badge/dashboard-Notion_API-000000?logo=notion&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-82_passing_(offline)-2ea44f?logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-90_passing_(offline)-2ea44f?logo=pytest&logoColor=white)
 
 ---
 
@@ -17,7 +17,7 @@
 - **Automatic & Manual Stock Splits:** Detects corporate splits via `yfinance` (e.g., `SNDK` 8:1), replays trades and splits chronologically, patches Notion shares & average price, and auto-refreshes live prices + KPI cards.
 - **Monthly Statement Sync & Reconciler:** Handles Dime!'s faux-bold doubled-character PDF encoding to sync Page 2 Mutual Funds (with `IGNORED_TICKERS` support), Page 3 USD Cash (`USD-CASH`) & cumulative dividends, and reconciles Pages 5–6 Offshore US stocks & ETFs against SQLite to flag any share mismatches (`> 1e-4`).
 - **Daily EOD History & VOO Benchmark + Alpha:** Records daily portfolio snapshots indexed against `VOO` from a persisted baseline (`Portfolio Return %`, `VOO Price`, `VOO Return %`, `Alpha vs VOO %`) so both curves start at `0.00%` on the same baseline date.
-- **Upcoming Catalysts Calendar (Auto-Icons & Live Macro):** Syncs upcoming **Earnings** (with confirmed `BMO`/`AMC` timing), **Ex-Dividend** dates, and **Macro** events (**FOMC** from Federal Reserve HTML + **US CPI** via FRED API → BLS HTML → `src/macro_calendar.json` with year-end rollover merge) into Notion with DST-aware Eastern Time release timestamps (`14:00 ET` FOMC, `08:30 ET` CPI) and automatic icon inheritance & backfills.
+- **Upcoming Catalysts Calendar:** Syncs individual-stock earnings and ex-dividend dates alongside FOMC, CPI, non-farm payrolls, the PCE Price Index, Bank of Thailand MPC decisions, and Quadruple Witching. Official calendars supply release dates, and the quarterly expiration dates are computed. US releases use DST-aware Eastern timestamps.
 - **Built for Unattended Cron (OCI / Linux VPS):** Includes `fcntl.flock` concurrency locking, rolling 14-day crash-safe SQLite backups, automatic 2 MB log trimming, atomic `data/summary.json` snapshots, NY market-hours guarding, Notion 429 backoff + diff-skipping, `--dry-run` on every command, and a unified CLI.
 
 ---
@@ -32,7 +32,7 @@ Gmail (no-reply@dime.co.th)
 Yahoo Finance (yfinance)    ──▶ [sync-prices]    ──▶ Notion Holdings (US + Gold GC=F + Cash FX) + KPI Cards + data/summary.json
                             ──▶ [sync-splits]    ──▶ SQLite stock_splits ──▶ Notion Shares & Avg Price
 Daily EOD (06:00 ICT)       ──▶ [sync-history]   ──▶ Notion Portfolio History (incl. VOO Benchmark & Alpha)
-Fed + FRED/BLS + yfinance   ──▶ [sync-catalysts] ──▶ Notion Dime Catalysts (Earnings, Ex-Div, FOMC & CPI Macro)
+Market calendars + yfinance ──▶ [sync-catalysts] ──▶ Notion Dime Catalysts (Earnings, Ex-Div & Macro)
 
 Unified Operations CLI      ──▶ [python -m src.cli] (health | status | add-split | rename-ticker | sync-* | backfill)
 ```
@@ -73,7 +73,9 @@ Fill in `.env` with your Notion integration token, Notion database IDs, and a [G
 | `DIME_PDF_PASSWORD` | No | Password if your Dime! PDF attachments are encrypted |
 | `INCLUDE_FEES_IN_COST` | No | `true` (default, uses Total incl. fees) or `false` (uses Gross) |
 | `IGNORED_TICKERS` | No | Comma-separated tickers to skip in `sync-monthly` (e.g., `KKP US500-UH-E`) |
-| `FRED_API_KEY` | No | Optional [FRED API key](https://fred.stlouisfed.org/docs/api/api_key.html) for live US CPI release dates (priority before BLS HTML & static JSON) |
+| `FRED_API_KEY` | No | Optional [FRED API key](https://fred.stlouisfed.org/docs/api/api_key.html) for US CPI, payrolls, and PCE release dates |
+
+See [`.env.example`](.env.example) for optional mail routing, benchmark and quote symbols, and operational limits.
 
 ### 3. Verify Connectivity & Dry-Run
 
@@ -103,7 +105,7 @@ Every sync and mutation command supports `--dry-run` so you can audit changes be
 | `sync-splits` | Check `yfinance` for stock splits on active US holdings & patch Notion | `--local-only`, `--dry-run` |
 | `sync-monthly` | Sync Mutual Funds, Page 3 `USD-CASH`/dividends & reconcile US shares from latest statement | `--pdf FILE`, `--all`, `--since YYYY-MM-DD`, `--dry-run` |
 | `sync-history` | Upsert one daily EOD snapshot + VOO Benchmark & Alpha into Portfolio History | `--date YYYY-MM-DD`, `--dry-run` |
-| `sync-catalysts` | Sync upcoming Earnings, Ex-Dividend, FOMC & US CPI events into Dime Catalysts | `--days-ahead 60`, `--dry-run` |
+| `sync-catalysts` | Preview or sync individual-stock earnings, ex-dividends, and macro events | `--days-ahead 60`, `--dry-run` |
 | `backfill` | Full historical Gmail backfill with holdings cross-check table | `--sync-notion`, `--since YYYY-MM-DD`, `--limit N`, `--dry-run` |
 | `add-split` | Manual stock split escape hatch (`TICKER YYYY-MM-DD RATIO`) | `--sync-notion`, `--dry-run` |
 | `rename-ticker` | Atomically migrate a ticker in SQLite & Notion (`OLD NEW`) | `--local-only`, `--dry-run` |
@@ -137,7 +139,7 @@ The sync engine connects to up to 5 Notion databases (exact property names docum
 2. **Dime Trade Logs (`NOTION_TRADES_DB_ID`):** Full trade history (`BUY`, `SELL`, `DIVIDEND`, `DEPOSIT`, `WITHDRAWAL`) linked via relation to **Dime Investment**.
 3. **Dime Portfolio History (`NOTION_HISTORY_DB_ID`):** One daily EOD snapshot (`YYYY-MM-DD`) capturing full-portfolio USD/THB value, cost, P/L, `USD/THB`, plus `Portfolio Return %`, `VOO Price`, `VOO Return %`, and `Alpha vs VOO %`.
 4. **Dime KPI Cards (`NOTION_KPI_DB_ID`):** Four summary cards (`Order` 1–4): **Total Value (USD)**, **Total Value (THB)**, **Unrealized P/L** (USD + THB), and **Sync Status** (appends `⚠️ Check cron.log` if a fallback FX rate or sync error occurs).
-5. **Dime Catalysts (`NOTION_CATALYSTS_DB_ID`, optional):** Upcoming **Earnings** (with confirmed `BMO`/`AMC` prefix), **Ex-Dividend** dates, and **Macro** events (**FOMC** `14:00 ET` + **US CPI** `08:30 ET`), idempotently keyed by `Event Key` with inherited holding icons (`📈`/`💵`/`🏛️`/`📊` fallbacks) and automatic icon backfills.
+5. **Dime Catalysts (`NOTION_CATALYSTS_DB_ID`, optional):** Upcoming individual-stock earnings and ex-dividend dates, plus macro catalysts. Notion upserts use `Event Key` and carry over supported holding icons.
 
 ---
 
@@ -153,7 +155,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 PROJECT=/home/ubuntu/dime-investment-tracking
 PY=/home/ubuntu/dime-investment-tracking/.venv/bin/python
 
-# 1. Live prices + KPI cards every 15 min (automatically skips outside NY 09:30–16:30 ET)
+# 1. Live prices + KPI cards every 15 min (uses NYSE sessions plus the configured post-close window)
 */15 * * * 1-6 cd $PROJECT && $PY -m src.cli sync-prices >> data/cron.log 2>&1
 
 # 2. Trade confirmations + automatic split check twice daily (07:30 & 19:30 ICT)
@@ -173,7 +175,7 @@ PY=/home/ubuntu/dime-investment-tracking/.venv/bin/python
 
 ## 🧪 Testing
 
-All 82 unit tests are **100% offline and mocked** — no live Notion, Gmail, FRED, or Yahoo Finance credentials are needed:
+All 90 unit tests are **100% offline and mocked** — no live Notion, Gmail, FRED, or Yahoo Finance credentials are needed:
 
 ```bash
 PYTHONPATH=. .venv/bin/python -m pytest -v
@@ -192,7 +194,7 @@ PYTHONPATH=. .venv/bin/python -m pytest -v
 │   ├── gmail_client.py     # Read-only IMAP header-first fetcher
 │   ├── ledger.py           # SQLite accounting engine (weighted-avg basis, splits, realized P/L, app_state)
 │   ├── macro_calendar.json # Fallback 2026–2027 FOMC & US CPI macro release dates
-│   ├── macro_fetcher.py    # Live Fed FOMC + FRED/BLS US CPI fetcher with secret redaction & rollover merge
+│   ├── macro_fetcher.py    # Official macro calendars, quarterly expiration math, and emergency fallback
 │   ├── market_data.py      # Batch yfinance quotes, Gold GC=F, USDTHB=X fallback, metadata, splits & calendars
 │   ├── notion_sync.py      # Rate-limited Notion API client (0.35s throttle, 429 backoff, diff-skip, icons)
 │   ├── ops.py              # flock locking, rolling 14-day SQLite backups, log trim, summary.json
@@ -203,8 +205,9 @@ PYTHONPATH=. .venv/bin/python -m pytest -v
 │   ├── sync_history.py     # Daily EOD Portfolio History snapshot + VOO Benchmark & Alpha upsert
 │   ├── sync_catalysts.py   # Upcoming Earnings (BMO/AMC), Ex-Dividend & Macro catalysts sync
 │   └── backfill.py         # Historical Gmail backfill & holdings cross-check table
-├── tests/                  # 82 offline mocked pytest unit tests
+├── tests/                  # 90 offline mocked pytest unit tests
 ├── AGENTS.md               # Detailed technical specification, schemas & engineering log
+├── HARDCODE_AUDIT.md       # Source inventory and scheduler changes
 ├── .env.example            # Environment variable template
 └── requirements.txt        # Python dependencies
 ```

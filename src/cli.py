@@ -223,7 +223,7 @@ def run_health_check(
         if gmail_client is not None:
             gmail_ctx = gmail_client
         elif config.gmail_address and config.gmail_app_password:
-            gmail_ctx = GmailClient(config.gmail_address, config.gmail_app_password)
+            gmail_ctx = GmailClient.from_config(config)
         else:
             gmail_ctx = None
 
@@ -245,14 +245,14 @@ def run_health_check(
         if fx_fetcher is not None:
             rate = float(fx_fetcher())
         else:
-            snap = fetch_market_data([])
+            snap = fetch_market_data([], fx_ticker=config.yahoo_usd_thb_ticker)
             rate = snap.usd_thb
         if rate > 0:
-            report.checks.append(HealthCheckItem("yfinance", True, f"USDTHB=X = {rate:.4f}"))
+            report.checks.append(HealthCheckItem("yfinance", True, f"{config.yahoo_usd_thb_ticker} = {rate:.4f}"))
         else:
-            report.checks.append(HealthCheckItem("yfinance", False, f"Invalid USDTHB=X rate: {rate}"))
+            report.checks.append(HealthCheckItem("yfinance", False, f"Invalid {config.yahoo_usd_thb_ticker} rate: {rate}"))
     except Exception as exc:
-        report.checks.append(HealthCheckItem("yfinance", False, f"USDTHB=X failed: {exc}"))
+        report.checks.append(HealthCheckItem("yfinance", False, f"{config.yahoo_usd_thb_ticker} failed: {exc}"))
 
     # 6. Recent errors in data/cron.log
     recent_errors = scan_recent_log_errors(target_log)
@@ -401,7 +401,7 @@ def run_add_split(
 
     with lock_ctx:
         if not dry_run:
-            create_rolling_backup(target_db)
+            create_rolling_backup(target_db, keep_days=config.backup_keep_days)
 
         if dry_run:
             ledger_ctx = Ledger.open_dry_run_copy(
@@ -470,7 +470,7 @@ def run_add_split(
                 logger.warning("Post-split live price + KPI refresh failed: %s", exc)
 
         if not dry_run and str(target_db) != ":memory:":
-            trim_log_file(target_db.parent / "cron.log")
+            trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return res
 
@@ -521,7 +521,7 @@ def run_rename_ticker(
 
     with lock_ctx:
         if not dry_run:
-            create_rolling_backup(target_db)
+            create_rolling_backup(target_db, keep_days=config.backup_keep_days)
 
         if dry_run:
             ledger_ctx = Ledger.open_dry_run_copy(
@@ -575,7 +575,7 @@ def run_rename_ticker(
                         )
 
         if not dry_run and str(target_db) != ":memory:":
-            trim_log_file(target_db.parent / "cron.log")
+            trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return res
 

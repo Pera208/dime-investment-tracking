@@ -1,11 +1,7 @@
 """Sync upcoming Earnings, Ex-Dividend, and Macro catalysts into Notion Dime Catalysts.
 
-Queries ``yf.Ticker(yahoo_sym).calendar`` (plus optional confirmed BMO/AMC timestamps) with a
-polite 0.5s delay between Active US holdings (``Individual Stock``, ``Equity ETF``,
-``Bond / Cash ETF``), combines them with live-fetched Fed FOMC & BLS US CPI dates (falling back
-per-source to ``src/macro_calendar.json``) formatted with timezone-aware ET timestamps, and
-idempotently upserts rows (including auto-icons & icon backfills) into Notion ``Dime Catalysts``
-keyed by ``Event Key``.
+Combines Yahoo Finance calendars for active individual stocks with official and
+calendar-derived macro events, then upserts by ``Event Key`` in Notion.
 """
 
 from __future__ import annotations
@@ -22,15 +18,14 @@ from typing import Any
 
 import httpx
 
-from src.config import Config, load_config
+from src.config import DEFAULT_CATALYST_DAYS_AHEAD, Config, load_config
 from src.macro_fetcher import (
-    DEFAULT_MACRO_CALENDAR_PATH,
     fetch_macro_events,
     format_macro_event_datetime,
+    macro_event_kind,
 )
 from src.market_data import TickerCalendar, fetch_ticker_calendar
 from src.notion_sync import (
-    US_SYNCABLE_ASSET_TYPES,
     NotionHoldingPage,
     NotionSyncClient,
     build_catalyst_properties,
@@ -43,13 +38,11 @@ from src.sync_prices import ICT_TZ
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DAYS_AHEAD = 60
-POLITE_YFINANCE_DELAY_SECONDS = 0.5
-
 EARNINGS_FALLBACK_ICON = build_emoji_icon("📈")
 EXDIV_FALLBACK_ICON = build_emoji_icon("💵")
-FOMC_MACRO_ICON = build_emoji_icon("🏛️")
-CPI_MACRO_ICON = build_emoji_icon("📊")
+MACRO_ICONS = {
+    "FOMC": "🏛️", "BOT": "🏛️", "CPI": "📊", "NFP": "📊", "PCE": "📊", "QUAD_WITCH": "📊",
+}
 
 
 @dataclass(frozen=True)
@@ -57,7 +50,7 @@ class CatalystItem:
     """A single normalized upcoming catalyst event ready for Notion upsert."""
 
     event: str
-    event_date: str  # ISO YYYY-MM-DD (Earnings/Ex-Div) or YYYY-MM-DDTHH:MM:SS-05:00/-04:00 (Macro)
+    event_date: str  # ISO date or timezone-aware datetime for scheduled US releases
     event_type: str  # "Earnings" | "Ex-Dividend" | "Macro"
     details: str
     event_key: str
@@ -94,11 +87,11 @@ class CatalystSyncResult:
 
 
 def is_eligible_for_catalyst_sync(page: NotionHoldingPage) -> bool:
-    """Return True iff the Notion holding is an Active US Stock or ETF."""
+    """Check whether an active individual stock has a ticker to query."""
     return (
         bool(page.ticker)
         and page.status == "Active"
-        and page.asset_type in US_SYNCABLE_ASSET_TYPES
+        and page.asset_type == "Individual Stock"
     )
 
 
@@ -112,12 +105,8 @@ def _resolve_holding_catalyst_icon(
 
 
 def _resolve_macro_icon(event_key: str) -> dict[str, Any] | None:
-    upper_key = event_key.strip().upper()
-    if upper_key.startswith("MACRO:FOMC:"):
-        return dict(FOMC_MACRO_ICON)
-    if upper_key.startswith("MACRO:CPI:"):
-        return dict(CPI_MACRO_ICON)
-    return None
+    emoji = MACRO_ICONS.get(macro_event_kind(event_key))
+    return build_emoji_icon(emoji) if emoji is not None else None
 
 
 def _format_revenue(revenue: float) -> str:
@@ -160,13 +149,13 @@ def extract_holding_catalysts(
     start_date: date,
     end_date: date,
 ) -> list[CatalystItem]:
-    """Extract in-window Earnings (Individual Stock only) and Ex-Dividend (all US holdings) items."""
-    if cal is None:
+    """Extract in-window earnings and ex-dividend dates for an eligible stock."""
+    if cal is None or not is_eligible_for_catalyst_sync(holding):
         return []
 
     items: list[CatalystItem] = []
 
-    if holding.asset_type == "Individual Stock" and cal.earnings_dates:
+    if cal.earnings_dates:
         earnings_date = cal.earnings_dates[0]
         if start_date <= earnings_date <= end_date:
             iso_dt = earnings_date.isoformat()
@@ -210,17 +199,14 @@ def load_macro_catalysts(
     start_date: date,
     end_date: date,
     macro_calendar_path: str | Path | None = None,
-    use_live: bool = False,
+    use_live: bool = True,
     fred_api_key: str = "",
     http_client: httpx.Client | None = None,
 ) -> list[CatalystItem]:
-    """Load upcoming Macro events (FOMC, US CPI) within ``[start_date, end_date]`` with ET timestamps.
-
-    When ``use_live`` is ``True``, fetches official Federal Reserve & FRED/BLS schedules first and
-    falls back per-source to ``src/macro_calendar.json``. Defaults to static JSON when called
-    directly so offline callers and unit tests stay deterministic.
-    """
+    """Load and format upcoming macro events in the inclusive window."""
     raw_events = fetch_macro_events(
+        start_date=start_date,
+        end_date=end_date,
         macro_calendar_path=macro_calendar_path,
         use_live=use_live,
         fred_api_key=fred_api_key,
@@ -256,7 +242,7 @@ def run_sync_catalysts(
     config: Config,
     *,
     dry_run: bool = False,
-    days_ahead: int = DEFAULT_DAYS_AHEAD,
+    days_ahead: int | None = None,
     today: str | date | None = None,
     macro_calendar_path: str | Path | None = None,
     use_live_macro: bool = True,
@@ -264,10 +250,14 @@ def run_sync_catalysts(
     notion_client: NotionSyncClient | None = None,
     calendar_fetcher: Callable[[str], TickerCalendar | None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
-    polite_delay_seconds: float = POLITE_YFINANCE_DELAY_SECONDS,
+    polite_delay_seconds: float | None = None,
     _acquire_lock: bool = True,
 ) -> CatalystSyncResult:
     """Fetch upcoming Earnings, Ex-Dividend, and Macro events and upsert into Notion Dime Catalysts."""
+    if days_ahead is None:
+        days_ahead = config.catalyst_days_ahead
+    if polite_delay_seconds is None:
+        polite_delay_seconds = config.catalyst_request_delay_seconds
     if days_ahead < 0:
         raise ValueError(f"days_ahead must be non-negative, got {days_ahead}")
     if not config.notion_holdings_db_id or not config.notion_catalysts_db_id:
@@ -405,7 +395,7 @@ def run_sync_catalysts(
                         result.actions.append(CatalystSyncAction(item=item, action="UPDATED"))
 
         if not dry_run and str(config.db_path) != ":memory:":
-            trim_log_file(config.db_path.parent / "cron.log")
+            trim_log_file(config.db_path.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return result
 
@@ -444,8 +434,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--days-ahead",
         type=int,
-        default=DEFAULT_DAYS_AHEAD,
-        help=f"Number of days ahead to include (default: {DEFAULT_DAYS_AHEAD}).",
+        help=f"Number of days ahead to include (CATALYST_DAYS_AHEAD or {DEFAULT_CATALYST_DAYS_AHEAD}).",
     )
     return parser
 

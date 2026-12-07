@@ -894,3 +894,11 @@ def test_monthly_statement_parses_spaced_signs_from_ubuntu_pdfplumber() -> None:
 
 
 
+
+
+def test_statement_accepts_four_digit_years_outside_old_regex_and_wider_fx() -> None:
+    from src.dime_parser import parse_monthly_statement_pages
+
+    statement = parse_monthly_statement_pages(["January 2100\n1 USD = 123.45 THB"])
+    assert statement.statement_month == "2100-01"
+    assert statement.statement_usd_thb == pytest.approx(123.45)

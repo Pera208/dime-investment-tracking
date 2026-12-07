@@ -16,9 +16,11 @@ from dataclasses import dataclass
 from datetime import date
 from email.header import decode_header
 
-GMAIL_IMAP_HOST = "imap.gmail.com"
-GMAIL_IMAP_PORT = 993
-DIME_SENDER = "no-reply@dime.co.th"
+from src.config import (
+    DEFAULT_DIME_SENDER, DEFAULT_GMAIL_IMAP_HOST, DEFAULT_GMAIL_IMAP_PORT,
+    DEFAULT_GMAIL_MAILBOX, Config,
+)
+
 CONFIRMATION_SUBJECT_KEYWORDS = ("confirmation note", "ใบยืนยันการซื้อขาย")
 MONTHLY_STATEMENT_SUBJECT_KEYWORDS = ("monthly statement", "สรุปข้อมูลการลงทุน")
 HEADER_FETCH_QUERY = "(BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID DATE)])"
@@ -188,8 +190,8 @@ class GmailClient:
         email_address: str,
         app_password: str,
         *,
-        host: str = GMAIL_IMAP_HOST,
-        port: int = GMAIL_IMAP_PORT,
+        host: str = DEFAULT_GMAIL_IMAP_HOST,
+        port: int = DEFAULT_GMAIL_IMAP_PORT,
         imap_factory: Callable[..., imaplib.IMAP4_SSL] | None = None,
     ) -> None:
         self.email_address = email_address.strip()
@@ -198,6 +200,13 @@ class GmailClient:
         self.port = port
         self._imap_factory = imap_factory
         self._conn: imaplib.IMAP4_SSL | None = None
+
+    @classmethod
+    def from_config(cls, config: Config) -> GmailClient:
+        return cls(
+            config.gmail_address, config.gmail_app_password,
+            host=config.gmail_imap_host, port=config.gmail_imap_port,
+        )
 
     def connect(self) -> None:
         if not self.email_address or not self.app_password:
@@ -228,8 +237,8 @@ class GmailClient:
         *,
         subject_predicate: Callable[[str], bool],
         since: str | date | None = None,
-        mailbox: str = "INBOX",
-        sender: str = DIME_SENDER,
+        mailbox: str = DEFAULT_GMAIL_MAILBOX,
+        sender: str = DEFAULT_DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
         newest_first: bool = False,
@@ -307,8 +316,8 @@ class GmailClient:
         self,
         *,
         since: str | date | None = None,
-        mailbox: str = "INBOX",
-        sender: str = DIME_SENDER,
+        mailbox: str = DEFAULT_GMAIL_MAILBOX,
+        sender: str = DEFAULT_DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
     ) -> Iterator[ConfirmationEmail]:
@@ -327,8 +336,8 @@ class GmailClient:
         *,
         since: str | date | None = None,
         limit: int | None = None,
-        mailbox: str = "INBOX",
-        sender: str = DIME_SENDER,
+        mailbox: str = DEFAULT_GMAIL_MAILBOX,
+        sender: str = DEFAULT_DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
     ) -> list[ConfirmationEmail]:
@@ -353,8 +362,8 @@ class GmailClient:
         self,
         *,
         since: str | date | None = None,
-        mailbox: str = "INBOX",
-        sender: str = DIME_SENDER,
+        mailbox: str = DEFAULT_GMAIL_MAILBOX,
+        sender: str = DEFAULT_DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
         latest_only: bool = False,
@@ -376,8 +385,8 @@ class GmailClient:
         *,
         since: str | date | None = None,
         limit: int | None = None,
-        mailbox: str = "INBOX",
-        sender: str = DIME_SENDER,
+        mailbox: str = DEFAULT_GMAIL_MAILBOX,
+        sender: str = DEFAULT_DIME_SENDER,
         skip_message_ids: Callable[[str], bool] | Container[str] | None = None,
         on_skipped: Callable[[str, str], None] | None = None,
         latest_only: bool = False,

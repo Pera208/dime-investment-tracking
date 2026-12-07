@@ -188,7 +188,7 @@ def run_sync_trades(
     limit: int | None = None,
     since: str | date | None = None,
     db_path: str | Path | None = None,
-    mailbox: str = "INBOX",
+    mailbox: str | None = None,
     sync_notion: bool = False,
     sync_splits: bool = False,
     auto_refresh_prices: bool = True,
@@ -222,7 +222,7 @@ def run_sync_trades(
 
     with lock_ctx:
         if not dry_run:
-            create_rolling_backup(target_db)
+            create_rolling_backup(target_db, keep_days=config.backup_keep_days)
 
         if dry_run:
             ledger_ctx = Ledger.open_dry_run_copy(
@@ -238,7 +238,7 @@ def run_sync_trades(
         client_ctx = (
             nullcontext(gmail_client)
             if gmail_client is not None
-            else GmailClient(config.gmail_address, config.gmail_app_password)
+            else GmailClient.from_config(config)
         )
 
         def _handle_skipped(_message_id: str, _subject: str) -> None:
@@ -248,7 +248,8 @@ def run_sync_trades(
         with ledger_ctx as ledger, client_ctx as client:
             for email_msg in client.iter_confirmation_emails(
                 since=since_date,
-                mailbox=mailbox,
+                mailbox=mailbox or config.gmail_mailbox,
+                sender=config.dime_sender,
                 skip_message_ids=ledger.is_email_processed,
                 on_skipped=_handle_skipped,
             ):
@@ -396,7 +397,7 @@ def run_sync_trades(
                 logger.warning("Post-trade live price + KPI refresh failed: %s", exc)
 
         if not dry_run and str(target_db) != ":memory:":
-            trim_log_file(target_db.parent / "cron.log")
+            trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return result
 
@@ -559,8 +560,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mailbox",
         type=str,
-        default="INBOX",
-        help="IMAP mailbox to scan (default: INBOX).",
+        help="IMAP mailbox to scan (defaults to GMAIL_MAILBOX).",
     )
     return parser
 

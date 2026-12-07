@@ -22,7 +22,9 @@ from datetime import date, datetime
 from pathlib import Path
 
 from src import dime_parser
-from src.config import Config, load_config
+from src.config import (
+    DEFAULT_SHARE_RECONCILE_TOLERANCE, DEFAULT_YAHOO_USD_THB_TICKER, Config, load_config,
+)
 from src.dime_parser import (
     DimeParseError,
     MutualFundHolding,
@@ -45,8 +47,6 @@ from src.sync_prices import ICT_TZ
 
 logger = logging.getLogger(__name__)
 
-SHARE_RECONCILE_TOLERANCE = 1e-4
-USD_CASH_TICKER = "USD-CASH"
 
 
 def normalize_ticker_key(name: str) -> str:
@@ -117,6 +117,7 @@ def _resolve_usd_thb(
     *,
     fx_fetcher: Callable[[], float] | None = None,
     cached_usd_thb: float | None = None,
+    fx_ticker: str = DEFAULT_YAHOO_USD_THB_TICKER,
 ) -> float:
     """Resolve USD/THB FX rate via live market data, falling back to statement or cached FX."""
     if fx_fetcher is not None:
@@ -128,7 +129,7 @@ def _resolve_usd_thb(
             logger.warning("Custom fx_fetcher failed (%s); falling back to statement FX.", exc)
     else:
         try:
-            snapshot = fetch_market_data([], fallback_usd_thb=cached_usd_thb)
+            snapshot = fetch_market_data([], fallback_usd_thb=cached_usd_thb, fx_ticker=fx_ticker)
             if snapshot.usd_thb > 0:
                 return snapshot.usd_thb
         except (MarketDataError, Exception) as exc:
@@ -149,7 +150,7 @@ def reconcile_offshore_shares(
     sqlite_holdings: Mapping[str, HoldingRecord],
     *,
     ignored_tickers: frozenset[str] = frozenset(),
-    tolerance: float = SHARE_RECONCILE_TOLERANCE,
+    tolerance: float = DEFAULT_SHARE_RECONCILE_TOLERANCE,
 ) -> tuple[int, list[ShareDiscrepancy]]:
     """Compare Offshore US share counts against SQLite ``current_shares``.
 
@@ -312,6 +313,7 @@ def _sync_statement_mutual_funds(
 def _upsert_usd_cash_holding(
     *,
     cash_usd: float,
+    ticker: str,
     statement_month: str,
     usd_thb: float,
     sync_iso: str,
@@ -323,7 +325,7 @@ def _upsert_usd_cash_holding(
     """Upsert the ``USD-CASH`` row in Notion ``Dime Investment``."""
     value_thb = cash_usd * usd_thb
     notes = f"As of {statement_month} statement"
-    key = normalize_ticker_key(USD_CASH_TICKER)
+    key = normalize_ticker_key(ticker)
     existing_page = holdings_by_ticker.get(key)
 
     if existing_page is None:
@@ -334,7 +336,7 @@ def _upsert_usd_cash_holding(
             value_thb=value_thb,
             last_synced_iso=sync_iso,
             notes=notes,
-            ticker=USD_CASH_TICKER,
+            ticker=ticker,
             include_ticker=True,
         )
         notion.create_page(holdings_db_id, props)
@@ -345,7 +347,7 @@ def _upsert_usd_cash_holding(
         value_thb=value_thb,
         last_synced_iso=sync_iso,
         notes=notes,
-        ticker=USD_CASH_TICKER,
+        ticker=ticker,
         include_ticker=False,
     )
     patch_props = diff_notion_properties(
@@ -369,7 +371,7 @@ def run_sync_monthly(
     since: str | date | None = None,
     scan_all: bool = False,
     db_path: str | Path | None = None,
-    mailbox: str = "INBOX",
+    mailbox: str | None = None,
     gmail_client: GmailClient | None = None,
     notion_client: NotionSyncClient | None = None,
     fx_fetcher: Callable[[], float] | None = None,
@@ -397,7 +399,7 @@ def run_sync_monthly(
 
     with lock_ctx:
         if not dry_run:
-            create_rolling_backup(target_db)
+            create_rolling_backup(target_db, keep_days=config.backup_keep_days)
 
         if dry_run:
             ledger_ctx = Ledger.open_dry_run_copy(
@@ -442,7 +444,7 @@ def run_sync_monthly(
                 client_ctx = (
                     nullcontext(gmail_client)
                     if gmail_client is not None
-                    else GmailClient(config.gmail_address, config.gmail_app_password)
+                    else GmailClient.from_config(config)
                 )
 
                 def _handle_skipped(message_id: str, subject: str) -> None:
@@ -459,7 +461,8 @@ def run_sync_monthly(
                 with client_ctx as client:
                     for email_msg in client.iter_monthly_statement_emails(
                         since=since_date,
-                        mailbox=mailbox,
+                        mailbox=mailbox or config.gmail_mailbox,
+                        sender=config.dime_sender,
                         skip_message_ids=ledger.is_email_processed,
                         on_skipped=_handle_skipped,
                         latest_only=not scan_all,
@@ -597,6 +600,7 @@ def run_sync_monthly(
                         stmt,
                         fx_fetcher=fx_fetcher,
                         cached_usd_thb=cached_fx,
+                        fx_ticker=config.yahoo_usd_thb_ticker,
                     )
                     result.usd_thb = usd_thb
 
@@ -634,6 +638,7 @@ def run_sync_monthly(
                         assert usd_thb is not None
                         result.cash_action = _upsert_usd_cash_holding(
                             cash_usd=stmt.cash_usd,
+                            ticker=config.usd_cash_ticker,
                             statement_month=stmt_month,
                             usd_thb=usd_thb,
                             sync_iso=sync_iso,
@@ -648,6 +653,7 @@ def run_sync_monthly(
                         stmt.offshore_holdings,
                         sqlite_holdings,
                         ignored_tickers=config.ignored_tickers,
+                        tolerance=config.share_reconcile_tolerance,
                     )
                     result.offshore_checked += checked
                     result.discrepancies.extend(discrepancies)
@@ -673,7 +679,7 @@ def run_sync_monthly(
                     _process_one(stmt, email_meta, notion=None, holdings_by_ticker={})
 
         if not dry_run and str(target_db) != ":memory:":
-            trim_log_file(target_db.parent / "cron.log")
+            trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return result
 
@@ -723,7 +729,7 @@ def format_monthly_summary(result: MonthlySyncResult) -> str:
 
     if result.discrepancies:
         lines.append("")
-        lines.append("Share Discrepancies (> 1e-4):")
+        lines.append("Share Discrepancies:")
         for d in result.discrepancies:
             lines.append(
                 f"  [WARNING] {d.ticker:<8} | Statement: {d.statement_shares:>12.7f} "
@@ -778,8 +784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mailbox",
         type=str,
-        default="INBOX",
-        help="IMAP mailbox to scan (default: INBOX).",
+        help="IMAP mailbox to scan (defaults to GMAIL_MAILBOX).",
     )
     return parser
 

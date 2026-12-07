@@ -74,7 +74,7 @@ def run_backfill(
     since: str | None = None,
     limit: int | None = None,
     db_path: str | Path | None = None,
-    mailbox: str = "INBOX",
+    mailbox: str | None = None,
     sync_notion: bool = False,
     gmail_client: GmailClient | None = None,
     notion_client: NotionSyncClient | None = None,
@@ -128,8 +128,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mailbox",
         type=str,
-        default="INBOX",
-        help="IMAP mailbox to scan (default: INBOX).",
+        help="IMAP mailbox to scan (defaults to GMAIL_MAILBOX).",
     )
     return parser
 

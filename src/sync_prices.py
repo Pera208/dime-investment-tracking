@@ -20,14 +20,17 @@ import logging
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, time as dt_time, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
-from src.config import Config, load_config
+from src.config import (
+    DEFAULT_PRICE_POST_CLOSE_MINUTES, DEFAULT_YAHOO_GOLD_TICKER,
+    DEFAULT_YAHOO_USD_THB_TICKER, Config, load_config,
+)
 from src.ledger import HoldingRecord, Ledger
-from src.market_data import GOLD_TICKER, MarketSnapshot, StockSplitEvent, fetch_market_data
+from src.market_data import NY_TZ, MarketSnapshot, StockSplitEvent, fetch_market_data, nyse_session
 from src.notion_sync import (
     CASH_ASSET_TYPES,
     LIVE_PRICED_ASSET_TYPES,
@@ -48,19 +51,19 @@ from src.sync_splits import SplitSyncResult, run_sync_splits
 
 logger = logging.getLogger(__name__)
 
-ICT_TZ = timezone(timedelta(hours=7))
-NY_TZ = ZoneInfo("America/New_York")
-NY_MARKET_OPEN = dt_time(9, 30)
-NY_MARKET_CLOSE = dt_time(16, 30)
+ICT_TZ = ZoneInfo("Asia/Bangkok")
 KPI_WARNING_SUFFIX = " · ⚠️ Check cron.log"
 
 
-def is_ny_market_hours(now_dt: datetime) -> bool:
-    """Return True iff ``now_dt`` falls within Mon–Fri 09:30–16:30 America/New_York."""
-    ny_now = now_dt.astimezone(NY_TZ)
-    if ny_now.weekday() >= 5:  # 5=Saturday, 6=Sunday
+def is_ny_market_hours(
+    now_dt: datetime, *, post_close_minutes: int = DEFAULT_PRICE_POST_CLOSE_MINUTES
+) -> bool:
+    """Allow pricing during a NYSE session and its post-close refresh window."""
+    session = nyse_session(now_dt.astimezone(NY_TZ).date())
+    if session is None:
         return False
-    return NY_MARKET_OPEN <= ny_now.time() <= NY_MARKET_CLOSE
+    opens_at, closes_at = session
+    return opens_at <= now_dt <= closes_at + timedelta(minutes=post_close_minutes)
 
 
 @dataclass(frozen=True)
@@ -136,10 +139,12 @@ def is_active_cash_holding(page: NotionHoldingPage) -> bool:
     )
 
 
-def build_symbol_overrides(pages: Iterable[NotionHoldingPage]) -> dict[str, str]:
+def build_symbol_overrides(
+    pages: Iterable[NotionHoldingPage], *, gold_ticker: str = DEFAULT_YAHOO_GOLD_TICKER,
+) -> dict[str, str]:
     """Map Notion tickers requiring non-standard Yahoo symbols (e.g., Gold -> GC=F)."""
     return {
-        page.ticker: GOLD_TICKER
+        page.ticker: gold_ticker
         for page in pages
         if page.ticker and page.asset_type == "Gold"
     }
@@ -151,6 +156,8 @@ def fetch_snapshot_for_pages(
     *,
     extra_tickers: Iterable[str] = (),
     fallback_usd_thb: float | None = None,
+    gold_ticker: str = DEFAULT_YAHOO_GOLD_TICKER,
+    fx_ticker: str = DEFAULT_YAHOO_USD_THB_TICKER,
 ) -> MarketSnapshot:
     """Invoke ``fetch_fn`` with tickers, ``symbol_overrides``, and ``fallback_usd_thb`` when supported."""
     tickers: list[str] = []
@@ -160,7 +167,7 @@ def fetch_snapshot_for_pages(
         if clean and clean not in seen:
             seen.add(clean)
             tickers.append(clean)
-    overrides = build_symbol_overrides(pages)
+    overrides = build_symbol_overrides(pages, gold_ticker=gold_ticker)
     try:
         sig = inspect.signature(fetch_fn)
     except (TypeError, ValueError):
@@ -176,6 +183,10 @@ def fetch_snapshot_for_pages(
         sig is None or "fallback_usd_thb" in sig.parameters or has_var_kw
     ):
         kwargs["fallback_usd_thb"] = fallback_usd_thb
+    if fx_ticker != DEFAULT_YAHOO_USD_THB_TICKER and (
+        sig is None or "fx_ticker" in sig.parameters or has_var_kw
+    ):
+        kwargs["fx_ticker"] = fx_ticker
 
     return fetch_fn(tickers, **kwargs)
 
@@ -289,7 +300,7 @@ def run_sync_prices(
 ) -> PriceSyncResult:
     """Fetch live US stock/ETF & Gold prices + USD/THB and update eligible Notion holdings + KPI cards.
 
-    Skips cleanly outside NY market hours (Mon–Fri 09:30–16:30 America/New_York)
+    Skips cleanly outside the NYSE session and the configured post-close window
     unless ``force=True``. Updates US equity/ETF, Gold (``GC=F``), and active ``Cash`` rows
     (keeping Cash ``Value ($) = Current Shares`` and updating ``Value (฿) = Value ($) * usd_thb``),
     while aggregating existing ``Value ($)``, ``Value (฿)``, and ``Cost ($)`` from all
@@ -298,10 +309,10 @@ def run_sync_prices(
     sync_time = (now_ict or datetime.now(ICT_TZ)).astimezone(ICT_TZ)
     sync_iso = sync_time.isoformat(timespec="seconds")
 
-    if not force and not is_ny_market_hours(sync_time):
+    if not force and not is_ny_market_hours(sync_time, post_close_minutes=config.price_post_close_minutes):
         ny_now = sync_time.astimezone(NY_TZ)
         reason = (
-            f"Outside NY market hours (Mon–Fri 09:30–16:30 ET; "
+            f"Outside NY market hours and the post-close window ("
             f"current NY time: {ny_now.strftime('%a %Y-%m-%d %H:%M %Z')}). "
             f"Pass --force to override."
         )
@@ -370,6 +381,8 @@ def run_sync_prices(
                 fetch_fn,
                 eligible_pages,
                 fallback_usd_thb=cached_usd_thb,
+                gold_ticker=config.yahoo_gold_ticker,
+                fx_ticker=config.yahoo_usd_thb_ticker,
             )
             result = PriceSyncResult(
                 dry_run=dry_run,
@@ -693,7 +706,7 @@ def run_sync_prices(
                     },
                 )
                 result.summary_json_path = str(summary_path)
-                trim_log_file(target_db.parent / "cron.log")
+                trim_log_file(target_db.parent / "cron.log", max_bytes=config.cron_log_max_bytes)
 
     return result
 
@@ -770,7 +783,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Run outside NY market hours (Mon–Fri 09:30–16:30 ET) and refresh KPI Card #4.",
+        help="Run outside the NYSE session and post-close window, and refresh KPI Card #4.",
     )
     parser.add_argument(
         "--sync-splits",

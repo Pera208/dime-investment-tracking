@@ -763,3 +763,39 @@ def test_monthly_snapshots_app_state_integrity_and_atomic_rename_ticker() -> Non
 
 
 
+
+
+def test_benchmark_configuration_preserves_existing_voo_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.notion_sync import build_history_snapshot_properties
+
+    monkeypatch.setenv("BENCHMARK_TICKER", " spy ")
+    monkeypatch.setenv("YAHOO_GOLD_TICKER", " XAUUSD=X ")
+    monkeypatch.setenv("CATALYST_DAYS_AHEAD", "45")
+    config = load_config(load_dotenv_file=False)
+    assert config.benchmark_ticker == "SPY"
+    assert config.yahoo_gold_ticker == "XAUUSD=X"
+    assert config.catalyst_days_ahead == 45
+
+    with Ledger(":memory:") as ledger:
+        ledger.set_voo_base_price(600)
+        ledger.set_portfolio_base_pl_pct(0.1)
+        assert ledger.get_voo_base_price(config.benchmark_ticker) is None
+        assert ledger.get_portfolio_base_pl_pct(config.benchmark_ticker) is None
+        ledger.set_voo_base_price(650, config.benchmark_ticker)
+        ledger.set_portfolio_base_pl_pct(0.2, config.benchmark_ticker)
+        assert ledger.get_voo_base_price() == 600
+        assert ledger.get_portfolio_base_pl_pct() == 0.1
+        assert ledger.get_voo_base_price(config.benchmark_ticker) == 650
+        assert ledger.get_portfolio_base_pl_pct(config.benchmark_ticker) == 0.2
+
+    properties = build_history_snapshot_properties(
+        snapshot_date="2027-01-04", value_usd=100, value_thb=3300, cost_usd=90,
+        pl_usd=10, pl_pct=0.11, usd_thb=33, portfolio_return_pct=0.03,
+        voo_price=650, voo_return_pct=0.02, alpha_vs_voo_pct=0.01,
+        benchmark_ticker=config.benchmark_ticker,
+    )
+    assert properties["SPY Price"]["number"] == 650
+    assert properties["SPY Return %"]["number"] == 0.02
+    assert properties["Portfolio Return vs SPY %"]["number"] == 0.03
+    assert properties["Alpha vs SPY %"]["number"] == 0.01
+    assert "VOO Price" not in properties

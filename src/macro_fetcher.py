@@ -1,27 +1,22 @@
-"""Live Federal Reserve (FOMC) and BLS (US CPI) macro calendar fetcher with JSON fallback.
-
-Fetches official schedules via ``httpx`` with a short timeout and browser-like User-Agent:
-- Federal Reserve FOMC Calendar: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
-- BLS US CPI Schedule: https://www.bls.gov/schedule/news_release/cpi.htm
-
-If either source fails (network error, HTTP error, or zero parsed dates), logs a warning and
-falls back independently to ``src/macro_calendar.json`` for that source.
-"""
+"""Official macro release schedules and calendar-derived market events."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
-from collections.abc import Mapping
+from calendar import FRIDAY
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+import pdfplumber
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +24,24 @@ NY_TZ = ZoneInfo("America/New_York")
 
 FED_FOMC_URL = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 BLS_CPI_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
-FRED_CPI_RELEASE_DATES_URL = "https://api.stlouisfed.org/fred/release/dates"
+BLS_NFP_URL = "https://www.bls.gov/schedule/news_release/empsit.htm"
+BEA_SCHEDULE_URL = "https://www.bea.gov/news/schedule"
+BOT_MPC_URL = "https://www.bot.or.th/en/our-roles/monetary-policy/mpc-meeting.html"
+FRED_RELEASE_DATES_URL = "https://api.stlouisfed.org/fred/release/dates"
+OMB_SCHEDULE_URL = "https://statspolicy.gov/assets/fcsm/files/docs/OMB_pfei_schedule_release_dates_cy{year}.pdf"
 FRED_CPI_RELEASE_ID = 10
+FRED_NFP_RELEASE_ID = 50
+FRED_PCE_RELEASE_ID = 54
+US_RELEASE_TIMES = {
+    "FOMC": time(14),
+    "CPI": time(8, 30),
+    "NFP": time(8, 30),
+    "PCE": time(8, 30),
+}
 DEFAULT_MACRO_CALENDAR_PATH = Path(__file__).resolve().parent / "macro_calendar.json"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-BROWSER_HTML_HEADERS: dict[str, str] = {
-    "User-Agent": DEFAULT_USER_AGENT,
+CALENDAR_HTML_HEADERS: dict[str, str] = {
+    "User-Agent": "dime-investment-tracking (economic calendar sync)",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
@@ -77,12 +80,13 @@ _MONTH_FULL_NAMES: dict[int, str] = {
     7: "July", 8: "August", 9: "September", 10: "October", 11: "November", 12: "December",
 }
 
-_FOMC_YEAR_HEADING_RE = re.compile(r"\b(20\d{2})\s+FOMC\s+Meetings?\b", re.IGNORECASE)
+_FOMC_YEAR_HEADING_RE = re.compile(r"\b(\d{4})\s+FOMC\s+Meetings?\b", re.IGNORECASE)
 _DAY_RANGE_RE = re.compile(r"(\d{1,2})\s*[-–—]\s*(\d{1,2})")
 _SINGLE_DAY_RE = re.compile(r"\b(\d{1,2})\b")
-_REF_MONTH_RE = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(20\d{2})\b")
-_BLS_RELEASE_DATE_RE = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(20\d{2})\b")
-_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
+_REF_MONTH_RE = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{4})\b")
+_BLS_RELEASE_DATE_RE = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})\b")
+_BOT_DECISION_DATE_RE = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 
 
 @dataclass(frozen=True)
@@ -92,24 +96,19 @@ class RawMacroEvent:
     event_date: date
     event: str
     details: str
-    event_key: str  # MACRO:FOMC:YYYY-MM-DD or MACRO:CPI:YYYY-MM-DD
+    event_key: str  # MACRO:<kind>:YYYY-MM-DD
+
+
+def macro_event_kind(event_key: str) -> str:
+    parts = event_key.strip().upper().split(":")
+    return parts[1] if len(parts) == 3 and parts[0] == "MACRO" else ""
 
 
 def format_macro_event_datetime(event_date: date, event_key: str) -> str:
-    """Format a Macro event date as timezone-aware ISO-8601 in America/New_York (EST/EDT).
-
-    - FOMC Rate Decision -> ``14:00:00`` ET (e.g., ``2026-12-09T14:00:00-05:00``)
-    - US CPI Release     -> ``08:30:00`` ET (e.g., ``2026-12-10T08:30:00-05:00``)
-    """
-    upper_key = event_key.strip().upper()
-    if upper_key.startswith("MACRO:FOMC:"):
-        return datetime(
-            event_date.year, event_date.month, event_date.day, 14, 0, 0, tzinfo=NY_TZ
-        ).isoformat()
-    if upper_key.startswith("MACRO:CPI:"):
-        return datetime(
-            event_date.year, event_date.month, event_date.day, 8, 30, 0, tzinfo=NY_TZ
-        ).isoformat()
+    """Use New York civil time for US releases and date-only values for other events."""
+    release_time = US_RELEASE_TIMES.get(macro_event_kind(event_key))
+    if release_time is not None:
+        return datetime.combine(event_date, release_time, tzinfo=NY_TZ).isoformat()
     return event_date.isoformat()
 
 
@@ -249,41 +248,102 @@ def parse_fed_fomc_html(html_text: str) -> list[RawMacroEvent]:
     return sorted(events_by_key.values(), key=lambda e: (e.event_date, e.event_key))
 
 
-class _BlsCpiHTMLParser(HTMLParser):
-    """Lightweight HTML table parser for BLS ``schedule/news_release/cpi.htm``."""
+class _ScheduleTables(HTMLParser):
+    """Read cells by table, including schedules nested inside layout tables."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.table_rows: list[list[str]] = []
-        self._in_tr = False
-        self._current_row: list[str] = []
-        self._in_td = False
-        self._cell_buf: list[str] = []
+        self.tables: list[list[list[str]]] = []
+        self._stack: list[list[list[str]]] = []
+        self._cells: list[list[str] | None] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "tr":
-            self._in_tr = True
-            self._current_row = []
-        elif tag in {"td", "th"} and self._in_tr:
-            self._in_td = True
-            self._cell_buf = []
+        if tag == "table":
+            rows: list[list[str]] = []
+            self.tables.append(rows)
+            self._stack.append(rows)
+            self._cells.append(None)
+        elif self._stack and tag == "tr":
+            self._stack[-1].append([])
+        elif self._stack and self._stack[-1] and tag in {"td", "th"}:
+            self._cells[-1] = []
+        elif self._cells and self._cells[-1] is not None and tag == "br":
+            self.handle_data(" ")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"td", "th"} and self._in_td:
-            self._in_td = False
-            self._current_row.append(" ".join("".join(self._cell_buf).split()))
-        elif tag == "tr" and self._in_tr:
-            self._in_tr = False
-            if self._current_row:
-                self.table_rows.append(self._current_row)
-            self._current_row = []
+        if not self._stack:
+            return
+        if tag in {"td", "th"} and (cell := self._cells[-1]) is not None:
+            self._stack[-1][-1].append(" ".join("".join(cell).split()))
+            self._cells[-1] = None
+        elif tag == "table":
+            self._stack.pop()
+            self._cells.pop()
 
     def handle_data(self, data: str) -> None:
-        if self._in_td:
-            self._cell_buf.append(data)
+        if self._cells and (cell := self._cells[-1]) is not None:
+            cell.append(data)
 
 
-def _parse_bls_release_date(text: str) -> date | None:
+def _parse_schedule_tables(html_text: str) -> list[list[list[str]]]:
+    parser = _ScheduleTables()
+    parser.feed(html_text)
+    parser.close()
+    return parser.tables
+
+
+def parse_bot_mpc_html(html_text: str) -> list[RawMacroEvent]:
+    """Read the MPC decision column, ignoring minutes and other publication dates."""
+    events: list[RawMacroEvent] = []
+    for rows in _parse_schedule_tables(html_text):
+        decision_column = None
+        for row in rows:
+            headings = [cell.casefold() for cell in row]
+            if "mpc decision date" in headings:
+                decision_column = headings.index("mpc decision date")
+                continue
+            if decision_column is None or len(row) <= decision_column:
+                continue
+            cell = row[decision_column]
+            decision_date = _parse_release_date(cell)
+            if decision_date is None and (match := _BOT_DECISION_DATE_RE.search(cell)):
+                day, month, year = match.groups()
+                decision_date = _parse_release_date(f"{month} {day} {year}")
+            if decision_date is not None:
+                events.append(_macro_event(
+                    "BOT", decision_date, "Bank of Thailand MPC Rate Decision",
+                    "Bank of Thailand Monetary Policy Committee policy rate decision",
+                ))
+    return _dedupe_events(events)
+
+
+def compute_quadruple_witching(start_date: date, end_date: date) -> list[RawMacroEvent]:
+    """Compute the third Friday of each quarter-end month in the inclusive window."""
+    events = []
+    for year in range(start_date.year, end_date.year + 1):
+        for month in range(3, 13, 3):
+            third_week = date(year, month, 15)
+            expiration = third_week + timedelta(days=(FRIDAY - third_week.weekday()) % 7)
+            if start_date <= expiration <= end_date:
+                events.append(_macro_event(
+                    "QUAD_WITCH", expiration, "Quadruple Witching",
+                    "Quarterly US derivatives expiration on the third Friday",
+                ))
+    return events
+
+
+def _macro_event(kind: str, event_date: date, title: str, details: str) -> RawMacroEvent:
+    return RawMacroEvent(event_date, title, details, f"MACRO:{kind}:{event_date.isoformat()}")
+
+
+def _dedupe_events(events: list[RawMacroEvent]) -> list[RawMacroEvent]:
+    return sorted(
+        {event.event_key: event for event in events}.values(),
+        key=lambda event: (event.event_date, event.event_key),
+    )
+
+
+def _parse_release_date(text: str) -> date | None:
     iso_match = _ISO_DATE_RE.search(text)
     if iso_match:
         try:
@@ -303,14 +363,9 @@ def _parse_bls_release_date(text: str) -> date | None:
         return None
 
 
-def parse_bls_cpi_html(html_text: str) -> list[RawMacroEvent]:
-    """Parse BLS US CPI release dates (Reference Month + Release Date) from official HTML."""
-    parser = _BlsCpiHTMLParser()
-    parser.feed(html_text)
-    parser.close()
-
-    events_by_key: dict[str, RawMacroEvent] = {}
-    for row in parser.table_rows:
+def _parse_bls_schedule(html_text: str, kind: str) -> list[RawMacroEvent]:
+    events: list[RawMacroEvent] = []
+    for row in (row for table in _parse_schedule_tables(html_text) for row in table):
         if len(row) < 2:
             continue
         ref_cell, rel_cell = row[0], row[1]
@@ -322,21 +377,45 @@ def parse_bls_cpi_html(html_text: str) -> list[RawMacroEvent]:
             continue
         ref_year = int(ref_match.group(2))
 
-        release_date = _parse_bls_release_date(rel_cell)
+        release_date = _parse_release_date(rel_cell)
         if release_date is None:
             continue
 
-        short_ref = f"{_MONTH_SHORT_NAMES[ref_month_num]} {ref_year}"
-        full_ref = f"{_MONTH_FULL_NAMES[ref_month_num]} {ref_year}"
-        event_key = f"MACRO:CPI:{release_date.isoformat()}"
-        events_by_key[event_key] = RawMacroEvent(
-            event_date=release_date,
-            event=f"US CPI Release ({short_ref})",
-            details=f"BLS Consumer Price Index for {full_ref} (08:30 ET)",
-            event_key=event_key,
-        )
+        if kind == "CPI":
+            events.append(_cpi_event(release_date, ref_year, ref_month_num))
+        else:
+            events.append(_macro_event(kind, release_date, "US Non-Farm Payrolls",
+                                       f"BLS Employment Situation for {ref_cell} (08:30 ET)"))
+    return _dedupe_events(events)
 
-    return sorted(events_by_key.values(), key=lambda e: (e.event_date, e.event_key))
+
+def parse_bls_cpi_html(html_text: str) -> list[RawMacroEvent]:
+    return _parse_bls_schedule(html_text, "CPI")
+
+
+def parse_bls_nfp_html(html_text: str) -> list[RawMacroEvent]:
+    return _parse_bls_schedule(html_text, "NFP")
+
+
+def parse_bea_pce_html(html_text: str) -> list[RawMacroEvent]:
+    """Read Personal Income and Outlays rows using the schedule's displayed year."""
+    events: list[RawMacroEvent] = []
+    for rows in _parse_schedule_tables(html_text):
+        year = None
+        for row in rows:
+            if not row:
+                continue
+            if match := re.fullmatch(r"Year\s+(\d{4})", row[0], re.IGNORECASE):
+                year = match.group(1)
+                continue
+            title = next((cell for cell in row if cell.startswith("Personal Income and Outlays,")), "")
+            month_day = re.match(r"[A-Za-z]+\.?\s+\d{1,2}\b", row[0])
+            if year and title and month_day:
+                release_date = _parse_release_date(f"{month_day.group()} {year}")
+                if release_date is not None:
+                    events.append(_macro_event("PCE", release_date, "US PCE Price Index",
+                                               f"BEA {title} (08:30 ET)"))
+    return _dedupe_events(events)
 
 
 def _redact_api_key(text: str, secret: str = "") -> str:
@@ -347,49 +426,106 @@ def _redact_api_key(text: str, secret: str = "") -> str:
     return redacted
 
 
-def parse_fred_cpi_json(payload: Mapping[str, Any]) -> list[RawMacroEvent]:
-    """Parse FRED ``release/dates`` JSON payload for US CPI (release_id=10).
+def _cpi_event(release_date: date, ref_year: int, ref_month: int) -> RawMacroEvent:
+    return _macro_event(
+        "CPI", release_date, f"US CPI Release ({_MONTH_SHORT_NAMES[ref_month]} {ref_year})",
+        f"BLS Consumer Price Index for {_MONTH_FULL_NAMES[ref_month]} {ref_year} (08:30 ET)",
+    )
 
-    Derives the reference month as the calendar month prior to each release date
-    (e.g., ``2026-12-10`` -> ``Nov 2026`` / ``November 2026``; ``2027-01-13`` ->
-    ``Dec 2026`` / ``December 2026``).
-    """
+
+def _cpi_event_for_prior_month(release_date: date) -> RawMacroEvent:
+    reference = release_date.replace(day=1) - timedelta(days=1)
+    return _cpi_event(release_date, reference.year, reference.month)
+
+
+def _parse_omb_table(rows: list[list[str | None]], year: int) -> list[RawMacroEvent]:
+    """Read the CPI and Employment Situation rows under the OMB month headers."""
+    months = range(1, 13)
+    month_columns: list[int] = []
+    events: list[RawMacroEvent] = []
+    for row in rows:
+        cells = [cell or "" for cell in row]
+        headings = [_parse_month_token(cell[:3]) for cell in cells]
+        if [month for month in headings if month is not None] == list(months):
+            month_columns = [index for index, month in enumerate(headings) if month is not None]
+            continue
+        if not month_columns or len(cells) <= month_columns[-1]:
+            continue
+        name = cells[month_columns[0] - 1].split("\n", 1)[0]
+        is_cpi = "Consumer Price Index" in name
+        if not is_cpi and "Employment Situation" not in name:
+            continue
+        for month, column in zip(months, month_columns):
+            days = re.findall(r"\b\d{1,2}\b", cells[column])
+            if len(days) != 1:
+                continue
+            try:
+                release_date = date(year, month, int(days[0]))
+            except ValueError:
+                continue
+            if is_cpi:
+                events.append(_cpi_event_for_prior_month(release_date))
+            else:
+                events.append(_macro_event("NFP", release_date, "US Non-Farm Payrolls",
+                                           "BLS Employment Situation report (08:30 ET)"))
+    return events
+
+
+def _fetch_omb_labor_schedule(http: httpx.Client, year: int) -> list[RawMacroEvent]:
+    """Fetch the official annual federal indicator PDF if the BLS calendar is incomplete."""
+    try:
+        response = http.get(OMB_SCHEDULE_URL.format(year=year))
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning("OMB federal indicator calendar for %d could not be fetched: %s", year, exc)
+        return []
+    try:
+        with pdfplumber.open(BytesIO(response.content)) as pdf:
+            events = [
+                event for page in pdf.pages for table in page.extract_tables()
+                for event in _parse_omb_table(table, year)
+            ]
+    except Exception as exc:
+        logger.warning("OMB federal indicator calendar for %d could not be parsed: %s", year, exc)
+        return []
+    if not events:
+        logger.warning("OMB federal indicator calendar for %d returned no recognizable labor dates.", year)
+    return _dedupe_events(events)
+
+
+def parse_fred_release_dates(payload: Any, *, kind: str, release_id: int) -> list[RawMacroEvent]:
+    """Parse the common FRED release/dates payload for CPI, NFP, or PCE."""
     if not isinstance(payload, Mapping):
         return []
     raw_dates = payload.get("release_dates")
     if not isinstance(raw_dates, list):
         return []
 
-    events_by_key: dict[str, RawMacroEvent] = {}
+    events: list[RawMacroEvent] = []
     for entry in raw_dates:
-        if not isinstance(entry, Mapping):
+        if not isinstance(entry, Mapping) or str(entry.get("release_id", release_id)) != str(release_id):
             continue
         raw_date = str(entry.get("date") or "").strip()
         if not raw_date:
             continue
         try:
-            release_date = date.fromisoformat(raw_date[:10])
+            release_date = date.fromisoformat(raw_date)
         except ValueError:
             continue
 
-        if release_date.month == 1:
-            ref_year = release_date.year - 1
-            ref_month_num = 12
+        if kind == "CPI":
+            events.append(_cpi_event_for_prior_month(release_date))
+        elif kind == "NFP":
+            events.append(_macro_event(kind, release_date, "US Non-Farm Payrolls",
+                                       "BLS Employment Situation report (08:30 ET)"))
         else:
-            ref_year = release_date.year
-            ref_month_num = release_date.month - 1
+            events.append(_macro_event(kind, release_date, "US PCE Price Index",
+                                       "BEA Personal Income and Outlays report (08:30 ET)"))
+    return _dedupe_events(events)
 
-        short_ref = f"{_MONTH_SHORT_NAMES[ref_month_num]} {ref_year}"
-        full_ref = f"{_MONTH_FULL_NAMES[ref_month_num]} {ref_year}"
-        event_key = f"MACRO:CPI:{release_date.isoformat()}"
-        events_by_key[event_key] = RawMacroEvent(
-            event_date=release_date,
-            event=f"US CPI Release ({short_ref})",
-            details=f"BLS Consumer Price Index for {full_ref} (08:30 ET)",
-            event_key=event_key,
-        )
 
-    return sorted(events_by_key.values(), key=lambda e: (e.event_date, e.event_key))
+def parse_fred_cpi_json(payload: Mapping[str, Any]) -> list[RawMacroEvent]:
+    return parse_fred_release_dates(payload, kind="CPI", release_id=FRED_CPI_RELEASE_ID)
 
 
 def load_static_macro_events(
@@ -431,122 +567,162 @@ def load_static_macro_events(
     return events
 
 
+def _fetch_html_schedule(
+    http: httpx.Client,
+    source: str,
+    url: str,
+    parser: Callable[[str], list[RawMacroEvent]],
+) -> list[RawMacroEvent]:
+    try:
+        response = http.get(url, headers=CALENDAR_HTML_HEADERS)
+        response.raise_for_status()
+        events = parser(response.text)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("%s calendar fetch failed: %s", source, exc)
+        return []
+    if not events:
+        logger.warning("%s calendar returned no recognizable dates (%s).", source, url)
+    return events
+
+
+def _fetch_fred_schedule(
+    http: httpx.Client,
+    kind: str,
+    release_id: int,
+    api_key: str,
+) -> list[RawMacroEvent]:
+    if not api_key:
+        return []
+    try:
+        response = http.get(
+            FRED_RELEASE_DATES_URL,
+            follow_redirects=False,
+            params={
+                "release_id": release_id,
+                "include_release_dates_with_no_data": "true",
+                "sort_order": "desc",
+                "file_type": "json",
+                "api_key": api_key,
+            },
+        )
+        response.raise_for_status()
+        events = parse_fred_release_dates(response.json(), kind=kind, release_id=release_id)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("FRED %s calendar fetch failed: %s", kind, _redact_api_key(str(exc), api_key))
+        return []
+    if not events:
+        logger.warning("FRED %s calendar returned no recognizable release dates.", kind)
+    return events
+
+
+def _release_month(day: date) -> date:
+    return day.replace(day=1)
+
+
+def _latest_release_month(events: list[RawMacroEvent]) -> date:
+    return max((_release_month(event.event_date) for event in events), default=date.min)
+
+
+def _needs_more_dates(events: list[RawMacroEvent], end_date: date | None) -> bool:
+    return not events or (end_date is not None and _latest_release_month(events) < _release_month(end_date))
+
+
+def _extend_unpublished_months(
+    primary: list[RawMacroEvent], additional: list[RawMacroEvent]
+) -> list[RawMacroEvent]:
+    last_primary_month = _latest_release_month(primary)
+    return primary + [
+        event for event in additional if _release_month(event.event_date) > last_primary_month
+    ]
+
+
 def fetch_macro_events(
     *,
+    start_date: date | None = None,
+    end_date: date | None = None,
     macro_calendar_path: str | Path | None = None,
     use_live: bool = True,
     fred_api_key: str = "",
     client: httpx.Client | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> list[RawMacroEvent]:
-    """Fetch official FOMC + US CPI schedules live, falling back per-source to static JSON.
+    """Fetch official schedules. Use bundled dates only when a live schedule is unavailable.
 
-    If ``use_live`` is ``False``, loads directly from ``src/macro_calendar.json``.
-    Otherwise:
-    - FOMC: fetches Federal Reserve ``fomccalendars.htm``, falling back to static JSON.
-    - US CPI: tries FRED API (``release_id=10``) first when ``fred_api_key`` is configured,
-      then BLS ``cpi.htm``, and finally ``src/macro_calendar.json``.
+    A supplied window also enables calendar-derived Quadruple Witching dates. For monthly
+    releases, the publishing agency can fill months FRED has not listed yet.
     """
-    static_events = load_static_macro_events(macro_calendar_path)
-    if not use_live:
-        return static_events
+    static_events: list[RawMacroEvent] | None = None
 
-    static_fomc = [e for e in static_events if e.event_key.upper().startswith("MACRO:FOMC:")]
-    static_cpi = [e for e in static_events if e.event_key.upper().startswith("MACRO:CPI:")]
-    static_other = [
-        e
-        for e in static_events
-        if not e.event_key.upper().startswith(("MACRO:FOMC:", "MACRO:CPI:"))
-    ]
+    def fallback(kind: str) -> list[RawMacroEvent]:
+        nonlocal static_events
+        if static_events is None:
+            try:
+                static_events = load_static_macro_events(macro_calendar_path)
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read the emergency macro calendar: %s", exc)
+                static_events = []
+        return [event for event in static_events if macro_event_kind(event.event_key) == kind]
+
+    computed = (
+        compute_quadruple_witching(start_date, end_date)
+        if start_date is not None and end_date is not None else []
+    )
+    kinds = ("FOMC", "CPI", "NFP", "PCE", "BOT")
+    if not use_live:
+        return _dedupe_events(computed + [event for kind in kinds for event in fallback(kind)])
 
     owns_client = client is None
-    http = client or httpx.Client(
-        timeout=timeout,
-        follow_redirects=True,
-    )
-
-    fomc_events: list[RawMacroEvent] = []
-    cpi_events: list[RawMacroEvent] = []
-    clean_fred_key = fred_api_key.strip()
+    http = client or httpx.Client(timeout=timeout, follow_redirects=True)
+    api_key = fred_api_key.strip()
+    if not api_key:
+        logger.info("FRED_API_KEY is unset. Using publishing-agency calendars for US releases.")
     try:
-        # 1. Federal Reserve FOMC Calendar
-        try:
-            resp_fed = http.get(FED_FOMC_URL, headers=BROWSER_HTML_HEADERS)
-            resp_fed.raise_for_status()
-            parsed_fomc = parse_fed_fomc_html(resp_fed.text)
-            if parsed_fomc:
-                fomc_events = parsed_fomc
-            else:
-                logger.warning(
-                    "Parsed 0 FOMC dates from %s; falling back to static macro_calendar.json.",
-                    FED_FOMC_URL,
-                )
-                fomc_events = static_fomc
-        except Exception as exc:
-            logger.warning(
-                "Live FOMC calendar fetch failed (%s); falling back to static macro_calendar.json.",
-                exc,
+        fomc = _fetch_html_schedule(http, "Federal Reserve FOMC", FED_FOMC_URL, parse_fed_fomc_html)
+        if not fomc or (start_date is not None and fomc[-1].event_date < start_date):
+            logger.warning("No current FOMC calendar available. Trying the emergency calendar.")
+            fomc = fallback("FOMC")
+
+        bot = _fetch_html_schedule(http, "Bank of Thailand MPC", BOT_MPC_URL, parse_bot_mpc_html)
+        if not bot or (start_date is not None and bot[-1].event_date < start_date):
+            bot = fallback("BOT")
+
+        cpi = _fetch_fred_schedule(http, "CPI", FRED_CPI_RELEASE_ID, api_key)
+        if _needs_more_dates(cpi, end_date):
+            bls = _fetch_html_schedule(http, "BLS CPI", BLS_CPI_URL, parse_bls_cpi_html)
+            cpi = _extend_unpublished_months(cpi, bls)
+
+        nfp = _fetch_fred_schedule(http, "NFP", FRED_NFP_RELEASE_ID, api_key)
+        if _needs_more_dates(nfp, end_date):
+            bls = _fetch_html_schedule(http, "BLS Employment Situation", BLS_NFP_URL, parse_bls_nfp_html)
+            nfp = _extend_unpublished_months(nfp, bls)
+        if start_date is not None and end_date is not None:
+            for year in range(start_date.year, end_date.year + 1):
+                last_month_in_year = min(_release_month(end_date), date(year, 12, 1))
+                if _needs_more_dates(cpi, last_month_in_year) or _needs_more_dates(nfp, last_month_in_year):
+                    labor = _fetch_omb_labor_schedule(http, year)
+                    cpi = _extend_unpublished_months(cpi, [e for e in labor if macro_event_kind(e.event_key) == "CPI"])
+                    nfp = _extend_unpublished_months(nfp, [e for e in labor if macro_event_kind(e.event_key) == "NFP"])
+        if _needs_more_dates(cpi, end_date):
+            cpi_with_fallback = _extend_unpublished_months(cpi, fallback("CPI"))
+            if cpi_with_fallback != cpi:
+                logger.warning("Live CPI schedules have limited coverage. Using emergency dates for unpublished months.")
+                cpi = cpi_with_fallback
+        if _needs_more_dates(nfp, end_date):
+            nfp = _extend_unpublished_months(nfp, fallback("NFP"))
+
+        pce = _fetch_fred_schedule(http, "PCE", FRED_PCE_RELEASE_ID, api_key)
+        if _needs_more_dates(pce, end_date):
+            this_bea = _fetch_html_schedule(http, "BEA current year", BEA_SCHEDULE_URL, parse_bea_pce_html)
+            pce = _extend_unpublished_months(pce, this_bea)
+        if _needs_more_dates(pce, end_date):
+            next_bea = _fetch_html_schedule(
+                http, "BEA next year", f"{BEA_SCHEDULE_URL}/next-year", parse_bea_pce_html,
             )
-            fomc_events = static_fomc
-
-        # 2. US CPI Schedule: FRED API (if key provided) -> BLS HTML -> static JSON
-        if clean_fred_key:
-            try:
-                resp_fred = http.get(
-                    FRED_CPI_RELEASE_DATES_URL,
-                    params={
-                        "release_id": FRED_CPI_RELEASE_ID,
-                        "include_release_dates_with_no_data": "true",
-                        "sort_order": "desc",
-                        "limit": 50,
-                        "file_type": "json",
-                        "api_key": clean_fred_key,
-                    },
-                )
-                resp_fred.raise_for_status()
-                parsed_fred_cpi = parse_fred_cpi_json(resp_fred.json())
-                if parsed_fred_cpi:
-                    merged_cpi = {e.event_key: e for e in static_cpi}
-                    for ev in parsed_fred_cpi:
-                        merged_cpi[ev.event_key] = ev
-                    cpi_events = list(merged_cpi.values())
-                else:
-                    logger.warning(
-                        "Parsed 0 CPI dates from FRED release/dates (release_id=%d); falling back to BLS.",
-                        FRED_CPI_RELEASE_ID,
-                    )
-            except Exception as exc:
-                safe_err = _redact_api_key(str(exc), clean_fred_key)
-                logger.warning(
-                    "Live FRED CPI schedule fetch failed (%s); falling back to BLS.",
-                    safe_err,
-                )
-
-        if not cpi_events:
-            try:
-                resp_bls = http.get(BLS_CPI_URL, headers=BROWSER_HTML_HEADERS)
-                resp_bls.raise_for_status()
-                parsed_cpi = parse_bls_cpi_html(resp_bls.text)
-                if parsed_cpi:
-                    cpi_events = parsed_cpi
-                else:
-                    logger.warning(
-                        "Parsed 0 CPI dates from %s; falling back to static macro_calendar.json.",
-                        BLS_CPI_URL,
-                    )
-                    cpi_events = static_cpi
-            except Exception as exc:
-                logger.warning(
-                    "Live BLS CPI schedule fetch failed (%s); falling back to static macro_calendar.json.",
-                    exc,
-                )
-                cpi_events = static_cpi
+            pce = _extend_unpublished_months(pce, next_bea)
+        if _needs_more_dates(pce, end_date):
+            pce = _extend_unpublished_months(pce, fallback("PCE"))
     finally:
         if owns_client:
             http.close()
 
-    combined_by_key: dict[str, RawMacroEvent] = {}
-    for ev in [*fomc_events, *cpi_events, *static_other]:
-        combined_by_key[ev.event_key] = ev
-
-    return sorted(combined_by_key.values(), key=lambda e: (e.event_date, e.event_key))
+    return _dedupe_events(computed + fomc + bot + cpi + nfp + pce)

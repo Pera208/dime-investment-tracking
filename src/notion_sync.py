@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 
+from src.config import DEFAULT_BENCHMARK_TICKER, DEFAULT_USD_CASH_TICKER
 from src.ledger import HoldingRecord, TradeRecord
 
 logger = logging.getLogger(__name__)
@@ -408,7 +409,7 @@ def build_cash_holding_properties(
     value_thb: float,
     last_synced_iso: str,
     notes: str | None = None,
-    ticker: str = "USD-CASH",
+    ticker: str = DEFAULT_USD_CASH_TICKER,
     include_ticker: bool = False,
 ) -> dict[str, Any]:
     """Build Dime Investment properties for USD-CASH Monthly Statement upsert."""
@@ -481,6 +482,7 @@ def build_history_snapshot_properties(
     voo_price: float | None = None,
     voo_return_pct: float | None = None,
     alpha_vs_voo_pct: float | None = None,
+    benchmark_ticker: str = DEFAULT_BENCHMARK_TICKER,
 ) -> dict[str, Any]:
     """Build Dime Portfolio History properties matching AGENTS.md Section 6."""
     props: dict[str, Any] = {
@@ -494,13 +496,17 @@ def build_history_snapshot_properties(
         "USD/THB": prop_number(usd_thb, decimals=4),
     }
     if portfolio_return_pct is not None:
-        props["Portfolio Return %"] = prop_number(portfolio_return_pct, decimals=6)
+        portfolio_return_key = (
+            "Portfolio Return %" if benchmark_ticker == DEFAULT_BENCHMARK_TICKER
+            else f"Portfolio Return vs {benchmark_ticker} %"
+        )
+        props[portfolio_return_key] = prop_number(portfolio_return_pct, decimals=6)
     if voo_price is not None:
-        props["VOO Price"] = prop_number(voo_price, decimals=2)
+        props[f"{benchmark_ticker} Price"] = prop_number(voo_price, decimals=2)
     if voo_return_pct is not None:
-        props["VOO Return %"] = prop_number(voo_return_pct, decimals=6)
+        props[f"{benchmark_ticker} Return %"] = prop_number(voo_return_pct, decimals=6)
     if alpha_vs_voo_pct is not None:
-        props["Alpha vs VOO %"] = prop_number(alpha_vs_voo_pct, decimals=6)
+        props[f"Alpha vs {benchmark_ticker} %"] = prop_number(alpha_vs_voo_pct, decimals=6)
     return props
 
 
@@ -813,15 +819,17 @@ class NotionSyncClient:
     def find_earliest_history_baseline(
         self,
         history_db_id: str,
+        *,
+        benchmark_ticker: str = DEFAULT_BENCHMARK_TICKER,
     ) -> tuple[float | None, float | None]:
-        """Return ``(voo_price, pl_pct)`` from the earliest Portfolio History snapshot with a VOO Price."""
+        """Return the earliest snapshot's benchmark price and portfolio P/L percentage."""
         pages = self.query_database(
             history_db_id,
             sorts=[{"property": "Date", "direction": "ascending"}],
         )
         for page in pages:
             props = page.get("properties") or {}
-            raw_price = extract_property_value(props.get("VOO Price"))
+            raw_price = extract_property_value(props.get(f"{benchmark_ticker} Price"))
             if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool) and raw_price > 0:
                 raw_pl_pct = extract_property_value(props.get("P/L %"))
                 pl_pct_val: float | None = None
